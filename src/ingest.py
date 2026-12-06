@@ -25,6 +25,7 @@ if __package__ in (None, ""):  # Support `python src/ingest.py`.
 
 from src.config import Settings
 from src.embeddings import Embedder, create_embedder
+from src.rag_techniques import recursive_split_text, replace_t_with_space
 from src.vector_store import VectorRecord, VectorStore, create_vector_store
 
 LOGGER = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ class IngestReport:
     store_location: str
     elapsed_ms: float
     reset: bool
+    chunking_strategy: str = "heading_aware"
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -83,9 +85,10 @@ class DocumentReadError(RuntimeError):
 
 
 def normalize_text(text: str) -> str:
-    """Normalize line endings/whitespace without destroying paragraph breaks."""
+    """Normalize line endings, tabs, and whitespace without destroying paragraphs."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u00a0", " ").replace("\u200b", "")
+    text = replace_t_with_space(text)
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
@@ -207,20 +210,57 @@ def chunk_document(
     *,
     chunk_size: int = 900,
     chunk_overlap: int = 150,
+    chunking_strategy: str = "heading_aware",
 ) -> list[TextChunk]:
     """Chunk one document and attach citation-friendly metadata."""
     if chunk_overlap >= chunk_size:
         raise ValueError("chunk_overlap must be smaller than chunk_size")
+    strategy = chunking_strategy.strip().lower()
+    if strategy not in {"heading_aware", "recursive"}:
+        raise ValueError(
+            f"Unknown chunking_strategy={chunking_strategy!r}. Use 'heading_aware' or 'recursive'."
+        )
 
     text = _strip_frontmatter(normalize_text(document.text))
+    doc_id = hashlib.sha256(document.source.encode("utf-8")).hexdigest()[:24]
+    chunks: list[TextChunk] = []
+
+    if strategy == "recursive":
+        windows = recursive_split_text(
+            text,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
+        for chunk_index, content in enumerate(windows):
+            metadata = {
+                "source": document.source,
+                "title": document.title,
+                "heading": document.title,
+                "chunk_index": chunk_index,
+                "doc_id": doc_id,
+                "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "char_count": len(content),
+                "chunking_strategy": strategy,
+            }
+            chunks.append(
+                TextChunk(
+                    id=_make_chunk_id(doc_id, chunk_index, content),
+                    text=content,
+                    source=document.source,
+                    title=document.title,
+                    heading=document.title,
+                    chunk_index=chunk_index,
+                    doc_id=doc_id,
+                    metadata=metadata,
+                )
+            )
+        return chunks
+
     sections = split_markdown_sections(text)
     if not sections:
         sections = [(document.title, text)]
 
-    doc_id = hashlib.sha256(document.source.encode("utf-8")).hexdigest()[:24]
-    chunks: list[TextChunk] = []
     chunk_index = 0
-
     for heading, body in sections:
         prefix = f"{heading}\n\n" if heading else ""
         effective_size = max(150, chunk_size - len(prefix))
@@ -238,6 +278,7 @@ def chunk_document(
                 "doc_id": doc_id,
                 "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 "char_count": len(content),
+                "chunking_strategy": strategy,
             }
             chunks.append(
                 TextChunk(
@@ -325,37 +366,12 @@ def load_documents(data_dir: Path) -> list[LoadedDocument]:
     return [load_document(path, data_dir=data_dir) for path in paths]
 
 
-def ingest_directory(
+def _embed_and_store_chunks(
+    chunks: list[TextChunk],
     settings: Settings,
-    *,
-    reset: bool = True,
-    embedder: Embedder | None = None,
-    store: VectorStore | None = None,
-) -> IngestReport:
-    """Load, chunk, embed, and persist every supported document in ``data_dir``."""
-    started = time.perf_counter()
-    settings.ensure_directories()
-    warnings: list[str] = []
-
-    documents = load_documents(settings.data_dir)
-    chunks: list[TextChunk] = []
-    for document in documents:
-        document_chunks = chunk_document(
-            document,
-            chunk_size=settings.chunk_size,
-            chunk_overlap=settings.chunk_overlap,
-        )
-        chunks.extend(document_chunks)
-        LOGGER.info("Chunked %s into %d chunks", document.source, len(document_chunks))
-
-    if not chunks:
-        raise ValueError("Documents were loaded but produced no text chunks")
-
-    embedder = embedder or create_embedder(settings)
-    store = store or create_vector_store(settings, embedder)
-    if reset:
-        store.reset()
-
+    embedder: Embedder,
+    store: VectorStore,
+) -> list[VectorRecord]:
     LOGGER.info(
         "Embedding %d chunks with %s (%s)",
         len(chunks),
@@ -378,6 +394,42 @@ def ingest_directory(
         chunk.to_record(embedding) for chunk, embedding in zip(chunks, embeddings, strict=True)
     ]
     store.add(records)
+    return records
+
+
+def ingest_directory(
+    settings: Settings,
+    *,
+    reset: bool = True,
+    embedder: Embedder | None = None,
+    store: VectorStore | None = None,
+) -> IngestReport:
+    """Load, chunk, embed, and persist every supported document in ``data_dir``."""
+    started = time.perf_counter()
+    settings.ensure_directories()
+    warnings: list[str] = []
+
+    documents = load_documents(settings.data_dir)
+    chunks: list[TextChunk] = []
+    for document in documents:
+        document_chunks = chunk_document(
+            document,
+            chunk_size=settings.chunk_size,
+            chunk_overlap=settings.chunk_overlap,
+            chunking_strategy=settings.chunking_strategy,
+        )
+        chunks.extend(document_chunks)
+        LOGGER.info("Chunked %s into %d chunks", document.source, len(document_chunks))
+
+    if not chunks:
+        raise ValueError("Documents were loaded but produced no text chunks")
+
+    embedder = embedder or create_embedder(settings)
+    store = store or create_vector_store(settings, embedder)
+    if reset:
+        store.reset()
+
+    records = _embed_and_store_chunks(chunks, settings, embedder, store)
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
     report = IngestReport(
@@ -389,17 +441,59 @@ def ingest_directory(
         store_location=store.location,
         elapsed_ms=elapsed_ms,
         reset=reset,
+        chunking_strategy=settings.chunking_strategy,
         warnings=warnings,
     )
     LOGGER.info(
-        "Indexed %d chunks from %d documents in %.1f ms (%s + %s)",
+        "Indexed %d chunks from %d documents in %.1f ms (%s + %s, strategy=%s)",
         report.chunks,
         report.documents,
         report.elapsed_ms,
         report.embedding_backend,
         report.vector_backend,
+        report.chunking_strategy,
     )
     return report
+
+
+def ingest_file(
+    path: Path,
+    settings: Settings,
+    *,
+    embedder: Embedder | None = None,
+    store: VectorStore | None = None,
+) -> IngestReport:
+    """Incrementally parse, chunk, embed, and upsert a single file into the store."""
+    started = time.perf_counter()
+    settings.ensure_directories()
+
+    document = load_document(path, data_dir=settings.data_dir)
+    chunks = chunk_document(
+        document,
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
+        chunking_strategy=settings.chunking_strategy,
+    )
+    if not chunks:
+        raise ValueError(f"Document {document.source} produced no text chunks")
+
+    embedder = embedder or create_embedder(settings)
+    store = store or create_vector_store(settings, embedder)
+    store.delete_source(document.source)
+    records = _embed_and_store_chunks(chunks, settings, embedder, store)
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+    return IngestReport(
+        documents=1,
+        chunks=len(records),
+        embedding_backend=embedder.name,
+        embedding_model=embedder.model_id,
+        vector_backend=store.backend_name,
+        store_location=store.location,
+        elapsed_ms=elapsed_ms,
+        reset=False,
+        chunking_strategy=settings.chunking_strategy,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -411,16 +505,27 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--chunk-size", type=int, help="Target chunk size in characters")
     parser.add_argument("--chunk-overlap", type=int, help="Overlap between adjacent chunks")
     parser.add_argument(
+        "--chunking-strategy",
+        choices=["heading_aware", "recursive"],
+        help="Chunking strategy: heading_aware or recursive (RAG_Techniques simple_rag)",
+    )
+    parser.add_argument(
         "--embedding-backend",
-        choices=["auto", "sentence-transformers", "hash"],
+        choices=["auto", "sentence-transformers", "huggingface", "hash"],
         help="Embedding backend override",
     )
     parser.add_argument(
         "--vector-backend",
-        choices=["auto", "chroma", "sqlite"],
+        choices=["auto", "chroma", "faiss", "sqlite"],
         help="Vector store backend override",
     )
-    parser.add_argument(
+    reset_group = parser.add_mutually_exclusive_group()
+    reset_group.add_argument(
+        "--reset",
+        action="store_true",
+        help="Clear the existing collection before indexing (default behavior)",
+    )
+    reset_group.add_argument(
         "--no-reset",
         action="store_true",
         help="Append/upsert instead of clearing the existing collection first",
@@ -443,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides["chunk_size"] = args.chunk_size
     if args.chunk_overlap is not None:
         overrides["chunk_overlap"] = args.chunk_overlap
+    if args.chunking_strategy:
+        overrides["chunking_strategy"] = args.chunking_strategy
     if args.embedding_backend:
         overrides["embedding_backend"] = args.embedding_backend
     if args.vector_backend:

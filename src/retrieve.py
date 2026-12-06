@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+if __package__ in (None, ""):  # Support `python src/retrieve.py`.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.embeddings import Embedder, content_tokens
 from src.vector_store import SearchHit, VectorStore
@@ -94,10 +99,22 @@ class Retriever:
         self.store = store
         self.embedder = embedder
 
-    def retrieve(self, question: str, *, top_k: int | None = None) -> list[RetrievedChunk]:
+    def retrieve(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        retrieval_mode: str | None = None,
+    ) -> list[RetrievedChunk]:
         question = question.strip()
         if len(question) < 2:
             raise ValueError("Question must contain at least two characters")
+
+        mode = (
+            retrieval_mode or getattr(self.settings, "retrieval_mode", "hybrid")
+        ).strip().lower()
+        if mode not in {"simple", "hybrid"}:
+            raise ValueError(f"Unknown retrieval_mode={mode!r}. Use 'simple' or 'hybrid'.")
 
         total = self.store.count()
         if total == 0:
@@ -107,7 +124,11 @@ class Retriever:
 
         requested_k = top_k if top_k is not None else self.settings.top_k
         requested_k = max(1, min(int(requested_k), 20))
-        candidate_count = max(self.settings.retrieval_candidates, requested_k * 3)
+        candidate_count = (
+            requested_k
+            if mode == "simple"
+            else max(self.settings.retrieval_candidates, requested_k * 3)
+        )
         candidate_count = min(candidate_count, total)
 
         query_embedding = self.embedder.embed_query(question)
@@ -115,11 +136,32 @@ class Retriever:
         if not hits:
             return []
 
-        # Do NOT min-max normalize cosine scores: when every candidate is a weak
-        # match, min-max turns noise into a perfect 1.0 and can outrank a clearly
-        # relevant chunk. Absolute cosine (clamped at zero) is monotonic and stable.
-        # The hashing fallback is lexical by nature, so give its exact-term signal
-        # more weight than a neural model needs.
+        if mode == "simple":
+            # Foundational Simple RAG (NirDiamant/RAG_Techniques -> simple_rag.ipynb):
+            # rank strictly by dense cosine vector similarity.
+            results: list[RetrievedChunk] = []
+            for hit in hits:
+                semantic = max(0.0, hit.score)
+                lexical = lexical_score(question, hit.text)
+                if semantic >= self.settings.min_retrieval_score:
+                    results.append(
+                        RetrievedChunk.from_hit(
+                            hit,
+                            score=semantic,
+                            vector_score=hit.score,
+                            lexical_score=lexical,
+                        )
+                    )
+            results = results[:requested_k]
+            LOGGER.info(
+                "Retrieved %d chunks (mode=simple) for %r (top_score=%.3f)",
+                len(results),
+                question[:80],
+                results[0].score if results else 0.0,
+            )
+            return results
+
+        # Hybrid rerank: do NOT min-max normalize cosine scores (turns noise into 1.0).
         if self.embedder.name == "hash":
             semantic_weight, lexical_weight = 0.40, 0.60
         else:
@@ -144,7 +186,7 @@ class Retriever:
         result = reranked[:requested_k]
 
         LOGGER.info(
-            "Retrieved %d chunks for %r (candidates=%d, top_score=%.3f)",
+            "Retrieved %d chunks (mode=hybrid) for %r (candidates=%d, top_score=%.3f)",
             len(result),
             question[:80],
             len(hits),

@@ -79,11 +79,13 @@ class Settings:
 
     chunk_size: int = 900
     chunk_overlap: int = 150
+    chunking_strategy: str = "heading_aware"
     embedding_batch_size: int = 32
 
     top_k: int = 4
     retrieval_candidates: int = 12
     min_retrieval_score: float = 0.0
+    retrieval_mode: str = "hybrid"
 
     embedding_backend: str = "auto"
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
@@ -114,6 +116,14 @@ class Settings:
             raise ValueError("RETRIEVAL_CANDIDATES must be >= TOP_K")
         if not 0.0 <= self.llm_temperature <= 2.0:
             raise ValueError("LLM_TEMPERATURE must be between 0 and 2")
+        if self.chunking_strategy not in {"heading_aware", "recursive"}:
+            raise ValueError(
+                f"CHUNKING_STRATEGY must be 'heading_aware' or 'recursive', got {self.chunking_strategy!r}"
+            )
+        if self.retrieval_mode not in {"simple", "hybrid"}:
+            raise ValueError(
+                f"RETRIEVAL_MODE must be 'simple' or 'hybrid', got {self.retrieval_mode!r}"
+            )
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -125,10 +135,12 @@ class Settings:
             vector_dir=vector_dir,
             chunk_size=_env_int("CHUNK_SIZE", 900),
             chunk_overlap=_env_int("CHUNK_OVERLAP", 150),
+            chunking_strategy=(_env("CHUNKING_STRATEGY", "heading_aware") or "heading_aware").lower(),
             embedding_batch_size=_env_int("EMBEDDING_BATCH_SIZE", 32),
             top_k=_env_int("TOP_K", 4),
             retrieval_candidates=_env_int("RETRIEVAL_CANDIDATES", 12),
             min_retrieval_score=_env_float("MIN_RETRIEVAL_SCORE", 0.0),
+            retrieval_mode=(_env("RETRIEVAL_MODE", "hybrid") or "hybrid").lower(),
             embedding_backend=(_env("EMBEDDING_BACKEND", "auto") or "auto").lower(),
             embedding_model=_env("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
             or DEFAULT_EMBEDDING_MODEL,

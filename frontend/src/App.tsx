@@ -10,6 +10,7 @@ import { WorkspaceSkeleton } from './components/Skeletons'
 
 const TicketWorkspace = lazy(() => import('./components/TicketWorkspace').then((module) => ({ default: module.TicketWorkspace })))
 const NewTicketDialog = lazy(() => import('./components/NewTicketDialog').then((module) => ({ default: module.NewTicketDialog })))
+const KnowledgeView = lazy(() => import('./components/KnowledgeView').then((module) => ({ default: module.KnowledgeView })))
 
 const TARGET_BY_PRIORITY: Record<Priority, string> = {
   P1: '4h',
@@ -22,6 +23,7 @@ const VIEW_LABEL: Record<WorkspaceView, string> = {
   inbox: 'Inbox',
   feedback: 'Feedback',
   customers: 'Customers',
+  knowledge: 'Knowledge Q&A',
 }
 
 const FILTER_LABEL: Record<QueueFilter, string> = {
@@ -145,6 +147,15 @@ export default function App() {
     }
   }, [filteredTickets, selectedId])
 
+  const refreshHealth = useCallback(async () => {
+    try {
+      const next = await getHealth(true)
+      setHealth(next)
+    } catch {
+      setHealth(null)
+    }
+  }, [])
+
   const changeView = useCallback((next: WorkspaceView) => {
     setView(next)
     if (next === 'feedback') {
@@ -153,7 +164,7 @@ export default function App() {
       if (firstDetractor) setSelectedId(firstDetractor.id)
     } else if (next === 'inbox') {
       setFilter('open')
-    } else {
+    } else if (next === 'customers') {
       setFilter('all')
     }
   }, [ticketList])
@@ -266,6 +277,7 @@ export default function App() {
         openCount={counts.open}
         detractorCount={detractorCount}
         channelCounts={channelCounts}
+        chunkCount={health?.chunks}
       />
 
       <div className="cx-shell">
@@ -276,33 +288,47 @@ export default function App() {
           health={health}
           onNewTicket={() => setNewTicketOpen(true)}
           onAsk={focusAssistant}
+          onOpenKnowledge={() => changeView(view === 'knowledge' ? 'inbox' : 'knowledge')}
+          isKnowledgeView={view === 'knowledge'}
           viewLabel={VIEW_LABEL[view]}
         />
 
-        <main className="cx-content">
-          <TicketQueue
-            tickets={filteredTickets}
-            selectedId={selected.id}
-            filter={filter}
-            onFilter={changeFilter}
-            onSelect={setSelectedId}
-            counts={counts}
-            detractorCount={detractorCount}
-            search={search}
-          />
-          <Suspense fallback={<WorkspaceSkeleton />}>
-          <TicketWorkspace
-            ticket={selected}
-            allTickets={ticketList}
-            health={health}
-            assistantRef={assistantRef}
-            onResolve={resolveTicket}
-            onReopen={reopenTicket}
-            onCloseLoop={closeLoop}
-            onReply={sendReply}
-          />
-          </Suspense>
-        </main>
+        {view === 'knowledge' ? (
+          <main className="cx-content cx-content--single">
+            <Suspense fallback={<WorkspaceSkeleton />}>
+              <KnowledgeView
+                health={health}
+                onRefreshHealth={refreshHealth}
+                onNotify={setToast}
+              />
+            </Suspense>
+          </main>
+        ) : (
+          <main className="cx-content">
+            <TicketQueue
+              tickets={filteredTickets}
+              selectedId={selected.id}
+              filter={filter}
+              onFilter={changeFilter}
+              onSelect={setSelectedId}
+              counts={counts}
+              detractorCount={detractorCount}
+              search={search}
+            />
+            <Suspense fallback={<WorkspaceSkeleton />}>
+              <TicketWorkspace
+                ticket={selected}
+                allTickets={ticketList}
+                health={health}
+                assistantRef={assistantRef}
+                onResolve={resolveTicket}
+                onReopen={reopenTicket}
+                onCloseLoop={closeLoop}
+                onReply={sendReply}
+              />
+            </Suspense>
+          </main>
+        )}
         <div className="cx-statusbar">
           <span>{filteredTickets.length} of {ticketList.length} tickets · {FILTER_LABEL[filter]}</span>
           <span>

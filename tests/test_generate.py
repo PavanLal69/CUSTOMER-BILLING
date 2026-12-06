@@ -65,3 +65,64 @@ def test_offline_generator_refuses_without_query_overlap() -> None:
 
     assert answer.citations == []
     assert "couldn't find" in answer.text.lower()
+
+
+def test_ollama_cloud_provider_is_accepted() -> None:
+    settings = Settings(
+        llm_provider="ollama-cloud",
+        ollama_api_key="test-key",
+        embedding_backend="hash",
+        vector_backend="sqlite",
+    )
+    generator = GroundedGenerator(settings)
+    assert generator.provider == "ollama-cloud"
+    assert generator.model == "gemma4:31b"
+    assert generator.base_url == "https://ollama.com/v1"
+    assert generator.api_key == "test-key"
+
+
+def test_loopback_llm_client_disables_proxy_env(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    class DummyResponse:
+        status_code = 200
+
+        def json(self) -> dict[str, object]:
+            return {
+                "choices": [
+                    {
+                        "message": {"content": "Employees get 20 days of PTO. [1]"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+    class DummyClient:
+        def __init__(self, *, timeout: float, trust_env: bool = True) -> None:
+            captured["timeout"] = timeout
+            captured["trust_env"] = trust_env
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, endpoint: str, json: dict, headers: dict):
+            captured["endpoint"] = endpoint
+            return DummyResponse()
+
+    monkeypatch.setattr("src.generate.httpx.Client", DummyClient)
+    settings = Settings(
+        llm_provider="ollama",
+        llm_base_url="http://127.0.0.1:11434/v1",
+        llm_model="llama3.2:3b",
+        embedding_backend="hash",
+        vector_backend="sqlite",
+    )
+    generator = GroundedGenerator(settings)
+    answer = generator.generate("How many PTO days?", [_chunk("Employees get 20 days of PTO.")])
+
+    assert captured["trust_env"] is False
+    assert answer.mode == "llm:ollama"
+    assert answer.citations == [1]

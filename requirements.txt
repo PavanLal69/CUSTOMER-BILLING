@@ -4,11 +4,15 @@ uvicorn[standard]>=0.30.0,<1.0
 pydantic>=2.8.0,<3.0
 httpx>=0.27.0,<1.0
 python-dotenv>=1.0.1,<2.0
+python-multipart>=0.0.9
 numpy>=1.26.0
 pypdf>=5.0.0
 
-# Recommended RAG backends: a local Hugging Face embedding model and ChromaDB.
-# The application can run without these (it falls back to hashing + SQLite), but
-# semantic retrieval quality is much better with Sentence Transformers.
+# Recommended RAG backends: open-source Hugging Face embeddings + persistent local vector store.
+# The app supports sentence-transformers or direct transformers+torch for Hugging Face models,
+# and ChromaDB, FAISS, or SQLite for vector storage.
 sentence-transformers>=3.0.0
+transformers>=4.40.0
+torch>=2.2.0
 chromadb>=0.5.0
+faiss-cpu>=1.8.0

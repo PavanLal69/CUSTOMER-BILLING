@@ -2,6 +2,7 @@ import {
   BookOpen,
   ChevronDown,
   CircleDot,
+  Database,
   Inbox,
   MessageSquareText,
   Settings2,
@@ -10,7 +11,7 @@ import {
 import { Avatar } from '../kit'
 import { csatBars, currentUser } from '../data'
 
-export type WorkspaceView = 'inbox' | 'feedback' | 'customers'
+export type WorkspaceView = 'inbox' | 'feedback' | 'customers' | 'knowledge'
 
 interface SidebarProps {
   view: WorkspaceView
@@ -18,15 +19,24 @@ interface SidebarProps {
   openCount: number
   detractorCount: number
   channelCounts: Record<string, number>
+  chunkCount?: number
 }
 
 const NAV = [
   { id: 'inbox' as const, label: 'Inbox', icon: Inbox },
   { id: 'feedback' as const, label: 'Feedback', icon: MessageSquareText },
   { id: 'customers' as const, label: 'Customers', icon: Users },
+  { id: 'knowledge' as const, label: 'Knowledge Q&A', icon: Database },
 ]
 
-export function Sidebar({ view, onViewChange, openCount, detractorCount, channelCounts }: SidebarProps) {
+export function Sidebar({
+  view,
+  onViewChange,
+  openCount,
+  detractorCount,
+  channelCounts,
+  chunkCount,
+}: SidebarProps) {
   return (
     <aside className="cx-sidebar">
       <div className="cx-brand">
@@ -60,6 +70,9 @@ export function Sidebar({ view, onViewChange, openCount, detractorCount, channel
               {item.id === 'feedback' && detractorCount > 0 && (
                 <span className="cx-nav__count cx-nav__count--quiet">{detractorCount}</span>
               )}
+              {item.id === 'knowledge' && typeof chunkCount === 'number' && (
+                <span className="cx-nav__count cx-nav__count--quiet">{chunkCount}</span>
+              )}
             </button>
           )
         })}
@@ -69,8 +82,8 @@ export function Sidebar({ view, onViewChange, openCount, detractorCount, channel
           onClick={() => window.open('/docs', '_blank', 'noopener,noreferrer')}
         >
           <BookOpen size={15} strokeWidth={1.8} aria-hidden />
-          <span>Knowledge</span>
-          <span className="cx-nav__external">API</span>
+          <span>API Swagger</span>
+          <span className="cx-nav__external">Docs</span>
         </button>
       </nav>
 

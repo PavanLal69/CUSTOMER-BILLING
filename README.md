@@ -24,16 +24,16 @@ ticketing, HR policy, security, expenses, and the Orbit product are all supporte
 
 | Concern | Implementation |
 | --- | --- |
-| Document ingestion | Markdown-aware heading parser, overlapping windows aligned to natural breaks, PDF support, stable chunk IDs, source/section metadata |
-| Embeddings | Local Hugging Face model through Sentence Transformers (`all-MiniLM-L6-v2` by default), with a deterministic offline fallback |
-| Vector database | Persistent local ChromaDB collection, with a persistent SQLite + NumPy fallback |
-| Retrieval quality | Cosine vector search + explainable lexical reranking (coverage + saturated term frequency) |
+| Document ingestion | Markdown-aware heading parser (`heading_aware`) + `NirDiamant/RAG_Techniques` `recursive` splitter (`recursive_split_text` + `replace_t_with_space`), PDF support, stable chunk IDs, source/section metadata, incremental single-file upload/ingest |
+| Embeddings | Local Hugging Face model (`all-MiniLM-L6-v2` by default) via `sentence-transformers` or direct `transformers` + `torch` mean pooling, with a deterministic offline hash fallback |
+| Vector database | Persistent local ChromaDB, FAISS (`IndexFlatIP`), or SQLite + NumPy cosine store |
+| Retrieval quality | Selectable `simple` mode (`RAG_Techniques` `simple_rag` pure vector similarity) or `hybrid` mode (cosine vector search + explainable lexical reranking) |
 | Grounded generation | Numbered context, strict system prompt, temperature 0, citation validation, refusal when context is insufficient |
 | Offline mode | Extractive answer built only from query-overlapping sentences, always cited |
-| API | FastAPI, Pydantic schemas, `/docs`, health/readiness, re-index endpoint, paginated source listing, gzip compression, static cache headers |
-| Frontend | React + Vite Customer Feedback & Ticketing workspace, served by FastAPI at `/app/`; queue, ticket detail, CSAT closed loop, new-ticket flow, and a live cited assistant |
+| API | FastAPI, Pydantic schemas, `/docs`, health/readiness, `/query`, `/retrieve`, `/ingest`, `/sources`, `/chunks`, `/techniques`, `/documents/upload`, gzip compression, static cache headers |
+| Frontend | React + Vite workspace served by FastAPI at `/app/`: Ticket Inbox, Feedback, Customers, **Knowledge Q&A & Vector Store Inspector**, and the live cited assistant panel |
 | Observability | Per-request latency, `Server-Timing`, slow-request logs, web-vitals reporting, optional OpenTelemetry traces |
-| Testing | 20 Python tests plus Playwright interaction checks for search, filters, feedback, resolution, ticket creation, and cited answers |
+| Testing | 31 Python tests covering `RAG_Techniques` helpers, ingestion, retrieval, generation, vector store inspection, document upload/delete, and FastAPI endpoints |
 
 ---
 
@@ -56,9 +56,20 @@ flowchart LR
     V --> X[Answer + citations + sources]
     W --> X
 
-    X --> UI[frontend/<br/>Feedback & Ticketing workspace]
+    X --> UI[frontend/<br/>CX + Knowledge Q&A UI]
     Q -. same request .-> UI
 ```
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete system architecture diagram, ingestion flowchart, query/retrieval flowchart, backend-to-RAG sequence diagram, and `vector_store/` storage schema.
+
+### `NirDiamant/RAG_Techniques` Integration (`simple_rag`)
+
+This project implements the foundational **Simple RAG** workflow from [`NirDiamant/RAG_Techniques`](https://github.com/NirDiamant/RAG_Techniques) (`all_rag_techniques/simple_rag.ipynb` and `helper_functions.py`) in [`src/rag_techniques.py`](src/rag_techniques.py), alongside the hybrid policy-Q&A baseline:
+
+- `replace_t_with_space()` — cleans `\t` formatting artifacts from PDFs and Markdown tables during ingestion.
+- `recursive_split_text()` — hierarchical separator-based overlapping chunker mirroring `RecursiveCharacterTextSplitter` (enabled via `CHUNKING_STRATEGY=recursive` or `--chunking-strategy recursive`).
+- `show_context()` — renders retrieved passages and scores for inspection in `/retrieve`, `/query`, and the Knowledge Q&A UI.
+- `SimpleRAGPipeline` — self-contained `ingest()` -> `retrieve(retrieval_mode="simple")` -> `ask()` pipeline over ChromaDB, FAISS, or SQLite.
 
 ### Request flow
 
@@ -86,13 +97,14 @@ rag-qa-project/
 │       ├── information-security-policy.md
 │       └── orbit-product-faq.md
 ├── docs/
+│   ├── ARCHITECTURE.md            # full system diagram, flowcharts, and storage schema
 │   └── frontend-preview.png       # UI screenshot used in this README
 ├── frontend/
 │   ├── src/
-│   │   ├── components/            # sidebar, queue, workspace, assistant, dialog
+│   │   ├── components/            # sidebar, queue, workspace, assistant, KnowledgeView, dialog
 │   │   ├── kit/                   # selected Stageshow parts + MIT notice
 │   │   ├── App.tsx                # workspace state and interactions
-│   │   ├── api.ts                 # /query and /health client
+│   │   ├── api.ts                 # /query, /retrieve, /chunks, /upload, /health client
 │   │   ├── data.ts                # realistic sample ticket corpus
 │   │   └── styles.css             # product UI, responsive rules
 │   ├── index.html
@@ -104,17 +116,19 @@ rag-qa-project/
 ├── src/
 │   ├── __init__.py
 │   ├── config.py                # env-driven settings
-│   ├── embeddings.py            # Sentence Transformers + hashing fallback
+│   ├── embeddings.py            # Sentence Transformers, HF Transformers, + hashing fallback
 │   ├── generate.py              # prompt, LLM call, citations, offline extractor
 │   ├── ingest.py                # parsing, chunking, embedding, persistence
 │   ├── main.py                  # FastAPI app + service layer + /app static mount
-│   ├── retrieve.py              # query embedding + hybrid reranking
-│   └── vector_store.py          # Chroma + SQLite persistence
+│   ├── rag_techniques.py        # NirDiamant/RAG_Techniques simple_rag helpers & pipeline
+│   ├── retrieve.py              # query embedding + simple/hybrid retrieval
+│   └── vector_store.py          # ChromaDB + FAISS + SQLite persistence
 ├── tests/
 │   ├── conftest.py
 │   ├── test_api.py
 │   ├── test_generate.py
 │   ├── test_ingest.py
+│   ├── test_rag_techniques.py
 │   └── test_retrieval.py
 ├── vector_store/
 │   └── .gitkeep                 # generated DB artifacts are git-ignored
@@ -350,13 +364,18 @@ Example (abridged):
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/` | Service metadata and links |
-| `GET` | `/health` | Readiness, chunk/document counts, effective backends |
-| `GET` | `/sources` | Indexed source files and chunk counts |
-| `POST` | `/query` | Retrieve, generate, and return answer + citations + source texts |
-| `POST` | `/ingest` | Re-index from `DATA_DIR`; `{"reset": true}` rebuilds cleanly |
+| `GET` | `/` | Service metadata and endpoint directory |
+| `GET` | `/health` | Readiness, chunk/document counts, embedding dimension, effective backends |
+| `GET` | `/techniques` | Active & available RAG techniques (`simple` vs `hybrid`, chunking strategies, vector backends) |
+| `GET` | `/sources` | Indexed source files and chunk counts (`limit`, `offset`) |
+| `GET` | `/chunks` | Inspect stored vector-store chunks, IDs, headings, hashes, dimensions, and text (`source`, `limit`, `offset`) |
+| `POST` | `/retrieve` | Run retrieval only (`simple` or `hybrid`) and return chunks + `show_context` prompt preview |
+| `POST` | `/query` | Retrieve, generate, and return answer + citations + source texts + `formatted_context` |
+| `POST` | `/ingest` | Re-index from `DATA_DIR`; accepts `reset` and optional `chunking_strategy` |
+| `POST` | `/documents/upload` | Upload `.md`, `.txt`, or `.pdf` and immediately chunk, embed, and store in vector DB |
+| `DELETE` | `/documents/{filename}` | Delete a document file and purge its chunks from the vector store |
 | `GET` | `/docs` | Swagger UI |
-| `GET` | `/app/` | Customer Feedback & Ticketing UI (after `npm run build`) |
+| `GET` | `/app/` | Workspace & Knowledge Q&A UI (after `npm run build`) |
 
 ### `POST /query`
 
@@ -365,11 +384,12 @@ Request body:
 ```json
 {
   "question": "How much can I spend on a hotel in India?",
-  "top_k": 4
+  "top_k": 4,
+  "retrieval_mode": "hybrid"
 }
 ```
 
-`top_k` is optional and clamped to 1–10 at the API boundary.
+`top_k` is optional and clamped to 1–20 at the API boundary. `retrieval_mode` is optional (`"simple"` for pure vector search from `RAG_Techniques` or `"hybrid"` for vector + lexical reranking).
 
 `GET /sources?limit=20&offset=0` returns a bounded page and includes `total`,
 `limit`, and `offset` for pagination. The default page size is 20 and the maximum
@@ -483,10 +503,12 @@ works with `LLM_PROVIDER=custom`, `LLM_BASE_URL`, `LLM_MODEL`, and `LLM_API_KEY`
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `EMBEDDING_BACKEND` | `auto` | `auto`, `sentence-transformers`, `hash` |
-| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Any local/HF Sentence Transformers model |
-| `VECTOR_BACKEND` | `auto` | `auto`, `chroma`, `sqlite` |
+| `EMBEDDING_BACKEND` | `auto` | `auto`, `sentence-transformers`, `huggingface`, `hash` |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Any local/HF Sentence Transformers or Transformers model |
+| `VECTOR_BACKEND` | `auto` | `auto`, `chroma`, `faiss`, `sqlite` |
 | `COLLECTION_NAME` | `northstar_docs` | Prefix for the persistent collection |
+| `CHUNKING_STRATEGY` | `heading_aware` | `heading_aware` or `recursive` (`RAG_Techniques` `simple_rag`) |
+| `RETRIEVAL_MODE` | `hybrid` | `simple` (`simple_rag` pure vector search) or `hybrid` |
 | `CHUNK_SIZE` | `900` | Target characters, including heading prefix |
 | `CHUNK_OVERLAP` | `150` | Overlap characters between adjacent windows |
 | `TOP_K` | `4` | Chunks passed to generation |
@@ -498,10 +520,8 @@ works with `LLM_PROVIDER=custom`, `LLM_BASE_URL`, `LLM_MODEL`, and `LLM_API_KEY`
 
 `auto` behavior:
 
-- **Embeddings:** use Sentence Transformers if the package is importable;
-  otherwise log a warning and use deterministic hashing.
-- **Vector store:** use Chroma if importable and initialization succeeds;
-  otherwise log a warning and use SQLite.
+- **Embeddings:** use Sentence Transformers if installed and available, else direct Hugging Face `transformers` + `torch` mean pooling; otherwise log a warning and use deterministic hashing.
+- **Vector store:** use ChromaDB if importable and initialization succeeds, else FAISS (`faiss-cpu`); otherwise log a warning and use SQLite.
 
 This makes the project runnable in a locked-down or offline environment without
 silently pretending that hash embeddings are neural embeddings.
@@ -656,7 +676,7 @@ calls an external API.
 Current result:
 
 ```text
-20 passed
+31 passed
 ```
 
 Tests cover:
@@ -758,7 +778,11 @@ feat(api): expose FastAPI query and ingestion endpoints
 test: cover ingestion, retrieval, generation, and API behavior
 docs: document setup, architecture, evaluation, and operations
 docs: document the local Ollama setup and evaluation mode
-feat(ui): add the Customer Feedback & Ticketing workspace
+feat(ui): add Customer Feedback and Ticketing workspace
+docs: document the Customer Feedback and Ticketing frontend
+Add performance improvements and Render deployment
+Polish support inbox with Unslop design pass
+feat(rag): integrate RAG_Techniques simple_rag, HF/FAISS backends, and inspector
 ```
 
 To publish it:

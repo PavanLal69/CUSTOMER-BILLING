@@ -10,23 +10,34 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+if __package__ in (None, ""):  # Support `python src/main.py`.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src import __version__
 from src.config import Settings
 from src.embeddings import create_embedder
 from src.generate import GroundedGenerator
-from src.ingest import IngestReport, ingest_directory
+from src.ingest import (
+    SUPPORTED_EXTENSIONS,
+    DocumentReadError,
+    IngestReport,
+    ingest_directory,
+    ingest_file,
+)
+from src.rag_techniques import TECHNIQUE_REGISTRY, show_context
 from src.retrieve import EmptyKnowledgeBaseError, Retriever, format_sources
 from src.vector_store import create_vector_store
 
@@ -41,25 +52,87 @@ FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 # ---------------------------------------------------------------------------
 
 
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+
+
+def _safe_document_path(data_dir: Path, filename: str) -> Path:
+    """Validate an uploaded or target document filename against traversal."""
+    clean_name = Path(filename or "").name
+    if (
+        not clean_name
+        or clean_name != filename
+        or clean_name.startswith(".")
+        or "/" in filename
+        or "\\" in filename
+    ):
+        raise HTTPException(status_code=400, detail="Invalid document filename")
+    if Path(clean_name).suffix.lower() not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unsupported file type {Path(clean_name).suffix!r}. "
+                f"Allowed: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
+            ),
+        )
+    base = data_dir.resolve()
+    target = (base / clean_name).resolve()
+    if target.parent != base:
+        raise HTTPException(status_code=400, detail="Invalid document path")
+    return target
+
+
 class QueryRequest(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
-            "example": {"question": "How many PTO days do employees get?", "top_k": 4}
+            "example": {
+                "question": "How many PTO days do employees get?",
+                "top_k": 4,
+                "retrieval_mode": "hybrid",
+            }
         }
     )
 
     question: str = Field(
         ...,
-        min_length=3,
+        min_length=2,
         max_length=2000,
         description="Natural-language question about the internal knowledge base.",
     )
     top_k: int | None = Field(
         default=None,
         ge=1,
-        le=10,
+        le=20,
         description="Optional number of chunks to retrieve; defaults to TOP_K.",
     )
+    retrieval_mode: Literal["simple", "hybrid"] | None = Field(
+        default=None,
+        description=(
+            "Retrieval technique: 'simple' (NirDiamant simple_rag pure vector search) "
+            "or 'hybrid' (vector + lexical rerank)."
+        ),
+    )
+
+    @field_validator("question")
+    @classmethod
+    def _validate_question(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("question must contain at least 2 non-whitespace characters")
+        return cleaned
+
+
+class RetrieveRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=2000)
+    top_k: int | None = Field(default=None, ge=1, le=20)
+    retrieval_mode: Literal["simple", "hybrid"] | None = None
+
+    @field_validator("question")
+    @classmethod
+    def _validate_question(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("question must contain at least 2 non-whitespace characters")
+        return cleaned
 
 
 class SourceOut(BaseModel):
@@ -72,7 +145,7 @@ class SourceOut(BaseModel):
     score: float
     vector_score: float
     lexical_score: float
-    cited: bool
+    cited: bool = False
     text: str = Field(description="The retrieved chunk text, including its heading.")
 
 
@@ -90,8 +163,19 @@ class QueryResponse(BaseModel):
     sources: list[SourceOut]
     model: str
     mode: str
+    retrieval_mode: str = "hybrid"
+    formatted_context: str = ""
     latency_ms: float
     warnings: list[str] = Field(default_factory=list)
+
+
+class RetrieveResponse(BaseModel):
+    question: str
+    retrieval_mode: str
+    top_k: int
+    sources: list[SourceOut]
+    formatted_context: str
+    latency_ms: float
 
 
 class HealthResponse(BaseModel):
@@ -101,10 +185,13 @@ class HealthResponse(BaseModel):
     documents: int
     embedding_backend: str
     embedding_model: str
+    embedding_dimension: int | None = None
     vector_backend: str
     vector_store: str
     llm_provider: str
     llm_model: str
+    retrieval_mode: str = "hybrid"
+    chunking_strategy: str = "heading_aware"
     version: str
 
 
@@ -114,6 +201,31 @@ class SourceListResponse(BaseModel):
     limit: int
     offset: int
     sources: list[dict[str, Any]]
+
+
+class ChunkListResponse(BaseModel):
+    count: int
+    total: int
+    limit: int
+    offset: int
+    vector_backend: str
+    vector_store: str
+    embedding_backend: str
+    embedding_model: str
+    chunks: list[dict[str, Any]]
+
+
+class DocumentUploadResponse(BaseModel):
+    filename: str
+    source: str
+    bytes_written: int
+    documents: int
+    chunks: int
+    embedding_backend: str
+    embedding_model: str
+    vector_backend: str
+    chunking_strategy: str
+    elapsed_ms: float
 
 
 class WebVitalEvent(BaseModel):
@@ -129,6 +241,10 @@ class IngestRequest(BaseModel):
         default=True,
         description="Clear the collection before indexing. Keep true for a clean rebuild.",
     )
+    chunking_strategy: Literal["heading_aware", "recursive"] | None = Field(
+        default=None,
+        description="Optional override: 'heading_aware' or 'recursive' (RAG_Techniques).",
+    )
 
 
 class IngestResponse(BaseModel):
@@ -140,6 +256,7 @@ class IngestResponse(BaseModel):
     store_location: str
     elapsed_ms: float
     reset: bool
+    chunking_strategy: str = "heading_aware"
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -158,9 +275,20 @@ class RAGService:
         self.retriever = Retriever(settings, self.store, self.embedder)
         self.generator = GroundedGenerator(settings)
 
-    def answer(self, question: str, *, top_k: int | None = None) -> QueryResponse:
+    def answer(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        retrieval_mode: str | None = None,
+    ) -> QueryResponse:
         started = time.perf_counter()
-        chunks = self.retriever.retrieve(question, top_k=top_k)
+        active_mode = (retrieval_mode or self.settings.retrieval_mode).strip().lower()
+        chunks = self.retriever.retrieve(
+            question,
+            top_k=top_k,
+            retrieval_mode=active_mode,
+        )
         generated = self.generator.generate(question, chunks)
 
         sources = format_sources(chunks)
@@ -187,23 +315,89 @@ class RAGService:
             sources=sources,
             model=generated.model,
             mode=generated.mode,
+            retrieval_mode=active_mode,
+            formatted_context=show_context(chunks),
             latency_ms=round((time.perf_counter() - started) * 1000, 1),
             warnings=generated.warnings,
         )
 
-    def ingest(self, *, reset: bool = True) -> IngestResponse:
+    def retrieve_only(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        retrieval_mode: str | None = None,
+    ) -> RetrieveResponse:
+        started = time.perf_counter()
+        active_mode = (retrieval_mode or self.settings.retrieval_mode).strip().lower()
+        effective_k = top_k if top_k is not None else self.settings.top_k
+        chunks = self.retriever.retrieve(
+            question,
+            top_k=effective_k,
+            retrieval_mode=active_mode,
+        )
+        sources = format_sources(chunks)
+        for source in sources:
+            source["cited"] = False
+        return RetrieveResponse(
+            question=question.strip(),
+            retrieval_mode=active_mode,
+            top_k=effective_k,
+            sources=sources,
+            formatted_context=show_context(chunks),
+            latency_ms=round((time.perf_counter() - started) * 1000, 1),
+        )
+
+    def ingest(
+        self,
+        *,
+        reset: bool = True,
+        chunking_strategy: str | None = None,
+    ) -> IngestResponse:
+        active_settings = (
+            self.settings.with_overrides(chunking_strategy=chunking_strategy)
+            if chunking_strategy
+            else self.settings
+        )
         report: IngestReport = ingest_directory(
-            self.settings,
+            active_settings,
             reset=reset,
             embedder=self.embedder,
             store=self.store,
         )
         return IngestResponse(**report.as_dict())
 
+    def ingest_uploaded_file(self, path: Path, bytes_written: int) -> DocumentUploadResponse:
+        report: IngestReport = ingest_file(
+            path,
+            self.settings,
+            embedder=self.embedder,
+            store=self.store,
+        )
+        return DocumentUploadResponse(
+            filename=path.name,
+            source=path.relative_to(self.settings.data_dir).as_posix(),
+            bytes_written=bytes_written,
+            documents=report.documents,
+            chunks=report.chunks,
+            embedding_backend=report.embedding_backend,
+            embedding_model=report.embedding_model,
+            vector_backend=report.vector_backend,
+            chunking_strategy=report.chunking_strategy,
+            elapsed_ms=report.elapsed_ms,
+        )
+
     def health(self) -> HealthResponse:
+        dimension: int | None = None
         try:
             chunks = self.store.count()
             source_count = self.store.source_count()
+            if chunks > 0:
+                sample = self.store.list_chunks(limit=1)
+                if sample and sample[0].get("dimension"):
+                    dimension = int(sample[0]["dimension"])
+            if dimension is None and self.embedder.name == "hash":
+                dimension = self.embedder.dimension
         except Exception:  # A broken store should surface as "not ready", not a 500.
             LOGGER.exception("Could not read vector-store health")
             chunks = 0
@@ -215,10 +409,13 @@ class RAGService:
             documents=source_count,
             embedding_backend=self.embedder.name,
             embedding_model=self.embedder.model_id,
+            embedding_dimension=dimension,
             vector_backend=self.store.backend_name,
             vector_store=self.store.location,
             llm_provider=self.generator.provider,
             llm_model=self.generator.model,
+            retrieval_mode=self.settings.retrieval_mode,
+            chunking_strategy=self.settings.chunking_strategy,
             version=__version__,
         )
 
@@ -264,7 +461,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=False,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["*"],
     )
     app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
@@ -340,8 +537,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "version": __version__,
             "docs": "/docs",
             "health": "/health",
+            "sources": "/sources",
+            "chunks": "/chunks",
+            "techniques": "/techniques",
+            "retrieve": "POST /retrieve",
             "query": "POST /query",
             "ingest": "POST /ingest",
+            "upload": "POST /documents/upload",
         }
         if FRONTEND_DIST.exists():
             payload["ui"] = "/app/"
@@ -350,6 +552,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health", response_model=HealthResponse, tags=["operations"])
     def health(request: Request) -> HealthResponse:
         return request.app.state.service.health()
+
+    @app.get("/techniques", tags=["rag"])
+    def list_techniques(request: Request) -> dict[str, Any]:
+        service: RAGService = request.app.state.service
+        return {
+            "active_retrieval_mode": service.settings.retrieval_mode,
+            "active_chunking_strategy": service.settings.chunking_strategy,
+            "supported_vector_backends": ["chroma", "faiss", "sqlite"],
+            "supported_embedding_backends": [
+                "sentence-transformers",
+                "huggingface",
+                "hash",
+            ],
+            "techniques": TECHNIQUE_REGISTRY,
+        }
 
     @app.get("/sources", response_model=SourceListResponse, tags=["knowledge base"])
     def list_sources(
@@ -361,6 +578,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sources = store.list_sources(limit=limit, offset=offset)
         return SourceListResponse(
             count=len(sources), total=store.source_count(), limit=limit, offset=offset, sources=sources
+        )
+
+    @app.get("/chunks", response_model=ChunkListResponse, tags=["knowledge base"])
+    def list_chunks(
+        request: Request,
+        source: str | None = Query(default=None, description="Optional source filename filter"),
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> ChunkListResponse:
+        service: RAGService = request.app.state.service
+        chunks = service.store.list_chunks(limit=limit, offset=offset, source=source)
+        total = service.store.chunk_count(source=source)
+        return ChunkListResponse(
+            count=len(chunks),
+            total=total,
+            limit=limit,
+            offset=offset,
+            vector_backend=service.store.backend_name,
+            vector_store=service.store.location,
+            embedding_backend=service.embedder.name,
+            embedding_model=service.embedder.model_id,
+            chunks=chunks,
         )
 
     @app.post("/metrics/web-vitals", status_code=202, include_in_schema=False)
@@ -375,21 +614,87 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {"status": "accepted"}
 
+    @app.post("/retrieve", response_model=RetrieveResponse, tags=["rag"])
+    def retrieve(payload: RetrieveRequest, request: Request) -> RetrieveResponse:
+        try:
+            return request.app.state.service.retrieve_only(
+                payload.question,
+                top_k=payload.top_k,
+                retrieval_mode=payload.retrieval_mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/query", response_model=QueryResponse, tags=["rag"])
     def query(payload: QueryRequest, request: Request) -> QueryResponse:
-        if not payload.question.strip():
-            raise HTTPException(status_code=422, detail="question must not be blank")
-        return request.app.state.service.answer(payload.question, top_k=payload.top_k)
+        try:
+            return request.app.state.service.answer(
+                payload.question,
+                top_k=payload.top_k,
+                retrieval_mode=payload.retrieval_mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/ingest", response_model=IngestResponse, tags=["knowledge base"])
     def ingest(payload: IngestRequest, request: Request) -> IngestResponse:
         try:
-            return request.app.state.service.ingest(reset=payload.reset)
+            return request.app.state.service.ingest(
+                reset=payload.reset,
+                chunking_strategy=payload.chunking_strategy,
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             LOGGER.exception("Ingestion endpoint failed")
             raise HTTPException(status_code=500, detail=f"Ingestion failed: {exc}") from exc
+
+    @app.post("/documents/upload", response_model=DocumentUploadResponse, tags=["knowledge base"])
+    async def upload_document(
+        request: Request,
+        file: UploadFile = File(...),
+    ) -> DocumentUploadResponse:
+        service: RAGService = request.app.state.service
+        service.settings.ensure_directories()
+        target = _safe_document_path(service.settings.data_dir, file.filename or "")
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit",
+            )
+
+        existed = target.exists()
+        backup = target.read_bytes() if existed else None
+        target.write_bytes(content)
+        try:
+            return service.ingest_uploaded_file(target, len(content))
+        except (DocumentReadError, ValueError) as exc:
+            if existed and backup is not None:
+                target.write_bytes(backup)
+            else:
+                target.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            if existed and backup is not None:
+                target.write_bytes(backup)
+            else:
+                target.unlink(missing_ok=True)
+            LOGGER.exception("Document upload ingestion failed")
+            raise HTTPException(status_code=500, detail=f"Upload ingestion failed: {exc}") from exc
+
+    @app.delete("/documents/{filename}", tags=["knowledge base"])
+    def delete_document(filename: str, request: Request) -> dict[str, Any]:
+        service: RAGService = request.app.state.service
+        target = _safe_document_path(service.settings.data_dir, filename)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"Document {filename!r} not found")
+        source_rel = target.relative_to(service.settings.data_dir).as_posix()
+        removed = service.store.delete_source(source_rel)
+        target.unlink()
+        return {"deleted": source_rel, "chunks_removed": removed}
 
     if FRONTEND_DIST.exists():
         app.mount("/app", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")

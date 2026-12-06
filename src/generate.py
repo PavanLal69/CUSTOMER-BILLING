@@ -11,7 +11,13 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+
+if __package__ in (None, ""):  # Support `python src/generate.py`.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx
 
@@ -214,7 +220,14 @@ class GroundedGenerator:
         self.api_key = settings.api_key_for(self.provider)
         self._configuration_warning: str | None = None
 
-        if self.provider not in {"offline", "ollama", "deepseek", "openai", "custom"}:
+        if self.provider not in {
+            "offline",
+            "ollama",
+            "ollama-cloud",
+            "deepseek",
+            "openai",
+            "custom",
+        }:
             self._configuration_warning = (
                 f"Unknown LLM_PROVIDER={self.provider!r}; using offline extractive answers."
             )
@@ -256,7 +269,12 @@ class GroundedGenerator:
         try:
             return self._llm_answer(question, chunks)
         except Exception as exc:  # Network, auth, quota, malformed response...
-            LOGGER.exception("LLM generation failed; using extractive fallback")
+            LOGGER.warning(
+                "LLM provider %s failed (%s: %s); using extractive fallback",
+                self.provider,
+                type(exc).__name__,
+                exc,
+            )
             fallback = self._extractive_answer(question, chunks)
             fallback.mode = "extractive-fallback"
             fallback.warnings.insert(
@@ -283,7 +301,11 @@ class GroundedGenerator:
             "stream": False,
         }
 
-        with httpx.Client(timeout=self.settings.llm_timeout_seconds) as client:
+        trust_env = urlparse(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}
+        with httpx.Client(
+            timeout=self.settings.llm_timeout_seconds,
+            trust_env=trust_env,
+        ) as client:
             response = client.post(endpoint, json=payload, headers=headers)
 
         if response.status_code >= 400:

@@ -74,9 +74,17 @@ QUESTIONS: list[dict[str, Any]] = [
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    parser.add_argument(
+        "--retrieval-mode",
+        choices=["simple", "hybrid"],
+        default=None,
+        help="Override retrieval mode (simple = RAG_Techniques baseline, hybrid = vector + lexical)",
+    )
     args = parser.parse_args(argv)
 
     settings = Settings.from_env()
+    if args.retrieval_mode:
+        settings = settings.with_overrides(retrieval_mode=args.retrieval_mode)
     embedder = create_embedder(settings)
     store = create_vector_store(settings, embedder)
     if store.count() == 0:
@@ -88,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
 
     results: list[dict[str, Any]] = []
     for item in QUESTIONS:
-        chunks = retriever.retrieve(item["question"])
+        chunks = retriever.retrieve(item["question"], retrieval_mode=settings.retrieval_mode)
         answer = generator.generate(item["question"], chunks)
         retrieval_hit = any(chunk.source == item["source"] for chunk in chunks)
         answer_has_fact = item["fact"].lower() in answer.text.lower()

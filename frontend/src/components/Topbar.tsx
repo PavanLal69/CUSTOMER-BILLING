@@ -11,10 +11,22 @@ interface TopbarProps {
   health: RagHealth | null
   onNewTicket: () => void
   onAsk: () => void
+  onOpenKnowledge: () => void
+  isKnowledgeView: boolean
   viewLabel: string
 }
 
-export function Topbar({ search, onSearch, searchRef, health, onNewTicket, onAsk, viewLabel }: TopbarProps) {
+export function Topbar({
+  search,
+  onSearch,
+  searchRef,
+  health,
+  onNewTicket,
+  onAsk,
+  onOpenKnowledge,
+  isKnowledgeView,
+  viewLabel,
+}: TopbarProps) {
   return (
     <header className="cx-topbar">
       <div className="cx-topbar__left">
@@ -55,9 +67,13 @@ export function Topbar({ search, onSearch, searchRef, health, onNewTicket, onAsk
           <span className="cx-model__dot" aria-hidden />
           {health ? health.llm_model.replace(':3b', ' 3B') : 'API offline'}
         </span>
-        <button type="button" className="cx-ghost-button cx-ask-button" onClick={onAsk}>
+        <button
+          type="button"
+          className="cx-ghost-button cx-ask-button"
+          onClick={isKnowledgeView ? onOpenKnowledge : onAsk}
+        >
           <BookOpen size={13} strokeWidth={1.8} aria-hidden />
-          Ask Northstar
+          {isKnowledgeView ? 'Back to Inbox' : 'Ask Northstar'}
         </button>
         <button type="button" className="cx-icon-button" aria-label="Help">
           <CircleHelp size={16} strokeWidth={1.8} />

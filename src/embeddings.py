@@ -1,10 +1,11 @@
 """Embedding backends.
 
-The production path uses a local Sentence Transformers model (a Hugging Face
-model downloaded once and cached on disk). The hashing backend is a deterministic
-fallback for offline environments and CI; it is lexical rather than semantic, but
-it keeps ingestion, retrieval, the API, and tests fully operational without a
-network connection.
+The production path uses an open-source Hugging Face embedding model
+(``sentence-transformers/all-MiniLM-L6-v2`` by default), loaded either through
+``sentence-transformers`` or directly via ``transformers`` + ``torch`` mean
+pooling. The hashing backend is a deterministic fallback for offline
+environments and CI so ingestion, retrieval, the API, and tests remain fully
+operational without a network connection.
 """
 
 from __future__ import annotations
@@ -196,43 +197,230 @@ class SentenceTransformerEmbedder(Embedder):
         return np.asarray(vectors, dtype=np.float32).tolist()
 
 
+class HuggingFaceTransformersEmbedder(Embedder):
+    """Open-source Hugging Face encoder using ``transformers`` + ``torch`` directly.
+
+    Computes attention-masked mean pooling followed by L2 normalization so
+    Sentence-Transformers models such as ``sentence-transformers/all-MiniLM-L6-v2``
+    work natively even when the ``sentence-transformers`` wrapper is absent.
+    """
+
+    def __init__(self, model_id: str, *, device: str | None = None, batch_size: int = 32) -> None:
+        self._model_id = model_id
+        self._device = device
+        self._batch_size = max(1, batch_size)
+        self._tokenizer = None
+        self._model = None
+        self._torch = None
+
+    @property
+    def name(self) -> str:
+        return "huggingface"
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def dimension(self) -> int:
+        _, model, _ = self._load()
+        hidden_size = getattr(getattr(model, "config", None), "hidden_size", None)
+        if hidden_size is None:
+            raise RuntimeError(f"Could not determine embedding dimension for {self._model_id}")
+        return int(hidden_size)
+
+    def _load(self):
+        if self._tokenizer is not None and self._model is not None and self._torch is not None:
+            return self._tokenizer, self._model, self._torch
+        try:
+            import torch
+            from transformers import AutoModel, AutoTokenizer
+        except ImportError as exc:  # pragma: no cover - environment dependent
+            raise RuntimeError(
+                "transformers and torch are required for EMBEDDING_BACKEND=huggingface."
+            ) from exc
+
+        LOGGER.info("Loading Hugging Face model %s (first run may download it)", self._model_id)
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(self._model_id)
+            model = AutoModel.from_pretrained(self._model_id)
+            device = self._device or ("cuda" if torch.cuda.is_available() else "cpu")
+            model = model.to(device)
+            model.eval()
+        except Exception as exc:  # pragma: no cover - network/model dependent
+            raise RuntimeError(
+                f"Could not load Hugging Face embedding model {self._model_id!r}. "
+                "Check network access/local cache, or set EMBEDDING_BACKEND=hash."
+            ) from exc
+
+        self._tokenizer = tokenizer
+        self._model = model
+        self._torch = torch
+        return self._tokenizer, self._model, self._torch
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        tokenizer, model, torch = self._load()
+        device = next(model.parameters()).device
+        vectors: list[np.ndarray] = []
+
+        with torch.no_grad():
+            for start in range(0, len(texts), self._batch_size):
+                batch = list(texts[start : start + self._batch_size])
+                encoded = tokenizer(
+                    batch,
+                    padding=True,
+                    truncation=True,
+                    max_length=512,
+                    return_tensors="pt",
+                )
+                encoded = {key: value.to(device) for key, value in encoded.items()}
+                outputs = model(**encoded)
+                token_embeddings = outputs.last_hidden_state
+                mask = encoded["attention_mask"].unsqueeze(-1).expand(token_embeddings.size()).float()
+                summed = torch.sum(token_embeddings * mask, dim=1)
+                counts = torch.clamp(mask.sum(dim=1), min=1e-9)
+                pooled = summed / counts
+                normalized = torch.nn.functional.normalize(pooled, p=2, dim=1)
+                vectors.append(normalized.cpu().numpy().astype(np.float32))
+
+        merged = np.vstack(vectors) if len(vectors) > 1 else vectors[0]
+        return merged.tolist()
+
+
+def _has_transformers_stack() -> bool:
+    return (
+        importlib.util.find_spec("transformers") is not None
+        and importlib.util.find_spec("torch") is not None
+    )
+
+
+def _is_hf_model_cached(model_id: str) -> bool:
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(model_id, "config.json")
+        return isinstance(cached, str)
+    except Exception:
+        return False
+
+
+def _is_hf_hub_reachable() -> bool:
+    import os
+
+    if os.getenv("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
+        return False
+    try:
+        import httpx
+
+        with httpx.Client(timeout=2.0) as client:
+            response = client.head(
+                "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/config.json",
+                follow_redirects=True,
+            )
+            return response.status_code < 400
+    except Exception:
+        return False
+
+
 def create_embedder(settings) -> Embedder:
     """Create the embedding backend selected by configuration.
 
-    ``auto`` prefers Sentence Transformers when the package is importable. It does
-    not attempt to download the model during app startup.
+    ``auto`` prefers Sentence Transformers, then direct Hugging Face
+    ``transformers`` + ``torch`` when the model can be loaded locally or
+    downloaded, falling back cleanly to ``HashingEmbedder`` when offline.
     """
     backend = settings.embedding_backend.strip().lower()
 
     if backend in {"hash", "hashing", "fallback"}:
         return HashingEmbedder()
 
-    if backend in {"sentence-transformers", "sentence_transformers", "st", "hf", "huggingface"}:
+    if backend in {"sentence-transformers", "sentence_transformers", "st"}:
         if importlib.util.find_spec("sentence_transformers") is None:
             raise RuntimeError(
                 "EMBEDDING_BACKEND=sentence-transformers requires the "
                 "sentence-transformers package. Install requirements.txt or use "
-                "EMBEDDING_BACKEND=hash."
+                "EMBEDDING_BACKEND=huggingface or EMBEDDING_BACKEND=hash."
             )
         return SentenceTransformerEmbedder(
             settings.embedding_model,
             batch_size=settings.embedding_batch_size,
         )
 
-    if backend == "auto":
+    if backend in {"hf", "huggingface", "transformers"}:
         if importlib.util.find_spec("sentence_transformers") is not None:
-            LOGGER.info("Using Sentence Transformers embedding model %s", settings.embedding_model)
             return SentenceTransformerEmbedder(
                 settings.embedding_model,
                 batch_size=settings.embedding_batch_size,
             )
+        if _has_transformers_stack():
+            return HuggingFaceTransformersEmbedder(
+                settings.embedding_model,
+                batch_size=settings.embedding_batch_size,
+            )
+        raise RuntimeError(
+            "EMBEDDING_BACKEND=huggingface requires sentence-transformers or "
+            "transformers + torch. Install requirements.txt or use EMBEDDING_BACKEND=hash."
+        )
+
+    if backend == "auto":
+        if importlib.util.find_spec("sentence_transformers") is not None:
+            if not _is_hf_model_cached(settings.embedding_model) and not _is_hf_hub_reachable():
+                LOGGER.warning(
+                    "Sentence Transformers model %s is not cached and Hugging Face is unreachable; "
+                    "using deterministic hashing embeddings.",
+                    settings.embedding_model,
+                )
+                return HashingEmbedder()
+            embedder = SentenceTransformerEmbedder(
+                settings.embedding_model,
+                batch_size=settings.embedding_batch_size,
+            )
+            try:
+                embedder._load()
+                LOGGER.info("Using Sentence Transformers embedding model %s", settings.embedding_model)
+                return embedder
+            except Exception as exc:  # pragma: no cover - offline/cache miss
+                LOGGER.warning(
+                    "Sentence Transformers model %s unavailable (%s); falling back to hash",
+                    settings.embedding_model,
+                    exc,
+                )
+                return HashingEmbedder()
+
+        if _has_transformers_stack():
+            if not _is_hf_model_cached(settings.embedding_model) and not _is_hf_hub_reachable():
+                LOGGER.warning(
+                    "Hugging Face model %s is not cached and Hugging Face is unreachable; "
+                    "using deterministic hashing embeddings.",
+                    settings.embedding_model,
+                )
+                return HashingEmbedder()
+            embedder_hf = HuggingFaceTransformersEmbedder(
+                settings.embedding_model,
+                batch_size=settings.embedding_batch_size,
+            )
+            try:
+                embedder_hf._load()
+                LOGGER.info("Using Hugging Face Transformers model %s", settings.embedding_model)
+                return embedder_hf
+            except Exception as exc:  # pragma: no cover - offline/cache miss
+                LOGGER.warning(
+                    "Hugging Face model %s unavailable (%s); falling back to hash",
+                    settings.embedding_model,
+                    exc,
+                )
+                return HashingEmbedder()
+
         LOGGER.warning(
-            "sentence-transformers is not installed; using deterministic hashing "
-            "embeddings. Install requirements.txt for semantic retrieval."
+            "Neither sentence-transformers nor transformers+torch is available; "
+            "using deterministic hashing embeddings. Install requirements.txt for "
+            "semantic retrieval."
         )
         return HashingEmbedder()
 
     raise ValueError(
         f"Unknown EMBEDDING_BACKEND={settings.embedding_backend!r}. "
-        "Use auto, sentence-transformers, or hash."
+        "Use auto, sentence-transformers, huggingface, or hash."
     )

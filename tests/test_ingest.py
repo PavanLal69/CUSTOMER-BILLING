@@ -10,6 +10,7 @@ from src.ingest import (
     LoadedDocument,
     chunk_document,
     ingest_directory,
+    ingest_file,
     load_document,
     split_markdown_sections,
 )
@@ -97,3 +98,19 @@ def test_unsupported_document_type(tmp_path: Path) -> None:
     path.write_text("not a markdown file", encoding="utf-8")
     with pytest.raises(DocumentReadError):
         load_document(path, data_dir=tmp_path)
+
+
+def test_recursive_chunking_and_single_file_ingest(settings: Settings) -> None:
+    ingest_directory(settings, reset=True)
+    extra = settings.data_dir / "release-notes.txt"
+    extra.write_text(
+        "Orbit 2.4 adds automatic CSAT detractor reminders within 24 hours.\tVerified.",
+        encoding="utf-8",
+    )
+    report = ingest_file(
+        extra,
+        settings.with_overrides(chunking_strategy="recursive"),
+    )
+    assert report.documents == 1
+    assert report.chunks >= 1
+    assert report.chunking_strategy == "recursive"
