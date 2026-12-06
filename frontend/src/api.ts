@@ -1,6 +1,29 @@
 export type RetrievalMode = 'simple' | 'hybrid'
 export type ChunkingStrategy = 'heading_aware' | 'recursive'
 
+export interface ChatTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface RagSimilarityResult {
+  text_a: string
+  text_b: string
+  similarity: number
+  distance: number
+  embedding_backend: string
+  embedding_model: string
+  dimension: number
+}
+
+export interface RagStreamMetadata {
+  question: string
+  effective_query: string
+  retrieval_mode: string
+  sources: RagSource[]
+  formatted_context: string
+}
+
 export interface RagCitation {
   index: number
   source: string
@@ -142,17 +165,19 @@ async function parseError(response: Response): Promise<string> {
 /** Deduplicate identical in-flight questions; the UI still guards its button. */
 export function askKnowledge(
   question: string,
-  options?: { topK?: number; retrievalMode?: RetrievalMode },
+  options?: { topK?: number; retrievalMode?: RetrievalMode; history?: ChatTurn[] },
 ): Promise<RagAnswer> {
   const clean = question.trim()
   const topK = options?.topK ?? 4
   const retrievalMode = options?.retrievalMode
-  const key = `${clean.toLowerCase()}::${topK}::${retrievalMode ?? 'default'}`
+  const history = options?.history ?? []
+  const key = `${clean.toLowerCase()}::${topK}::${retrievalMode ?? 'default'}::${history.length}`
   const existing = queryInFlight.get(key)
   if (existing) return existing
 
   const body: Record<string, unknown> = { question: clean, top_k: topK }
   if (retrievalMode) body.retrieval_mode = retrievalMode
+  if (history.length > 0) body.history = history
 
   const request = fetch(`${API_BASE}/query`, {
     method: 'POST',
@@ -169,15 +194,94 @@ export function askKnowledge(
   return request
 }
 
+export async function streamKnowledge(
+  question: string,
+  options: {
+    topK?: number
+    retrievalMode?: RetrievalMode
+    history?: ChatTurn[]
+    onMetadata?: (meta: RagStreamMetadata) => void
+    onToken?: (delta: string) => void
+  },
+): Promise<RagAnswer> {
+  const body: Record<string, unknown> = {
+    question: question.trim(),
+    top_k: options.topK ?? 4,
+  }
+  if (options.retrievalMode) body.retrieval_mode = options.retrievalMode
+  if (options.history && options.history.length > 0) body.history = options.history
+
+  const response = await fetch(`${API_BASE}/query/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) throw new Error(await parseError(response))
+  if (!response.body) {
+    return askKnowledge(question, options)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finalAnswer: RagAnswer | null = null
+
+  const dispatchBlock = (block: string) => {
+    let eventName = 'message'
+    const dataLines: string[] = []
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith('event:')) {
+        eventName = rawLine.slice(6).trim()
+      } else if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trim())
+      }
+    }
+    if (!dataLines.length) return
+    const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>
+    if (eventName === 'metadata' && options.onMetadata) {
+      options.onMetadata(payload as unknown as RagStreamMetadata)
+    } else if (eventName === 'token' && options.onToken && typeof payload.delta === 'string') {
+      options.onToken(payload.delta)
+    } else if (eventName === 'done') {
+      finalAnswer = payload as unknown as RagAnswer
+    }
+  }
+
+  while (true) {
+    const { done, value } = await reader.read()
+    buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done })
+    const parts = buffer.split(/\r?\n\r?\n/)
+    buffer = parts.pop() ?? ''
+    for (const part of parts) {
+      if (part.trim()) dispatchBlock(part)
+    }
+    if (done) break
+  }
+  if (buffer.trim()) dispatchBlock(buffer)
+  if (!finalAnswer) throw new Error('Stream ended without a final response')
+  return finalAnswer
+}
+
+export async function compareSimilarity(textA: string, textB: string): Promise<RagSimilarityResult> {
+  const response = await fetch(`${API_BASE}/similarity`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text_a: textA, text_b: textB }),
+  })
+  if (!response.ok) throw new Error(await parseError(response))
+  return (await response.json()) as RagSimilarityResult
+}
+
 export async function retrieveKnowledge(
   question: string,
-  options?: { topK?: number; retrievalMode?: RetrievalMode },
+  options?: { topK?: number; retrievalMode?: RetrievalMode; history?: ChatTurn[] },
 ): Promise<RagRetrieveResult> {
   const body: Record<string, unknown> = {
     question: question.trim(),
     top_k: options?.topK ?? 4,
   }
   if (options?.retrievalMode) body.retrieval_mode = options.retrievalMode
+  if (options?.history && options.history.length > 0) body.history = options.history
 
   const response = await fetch(`${API_BASE}/retrieve`, {
     method: 'POST',

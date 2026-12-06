@@ -15,7 +15,9 @@ generation, and inspection:
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -71,7 +73,88 @@ TECHNIQUE_REGISTRY: list[dict[str, Any]] = [
             "grounded LLM prompt with validated [n] citations",
         ],
     },
+    {
+        "id": "convo_rag",
+        "name": "ConvoRAG (Conversational Multi-Turn RAG)",
+        "source": "gurucharanmk/StepByStep-RAG -> ConvoRAG",
+        "description": (
+            "Carries multi-turn chat history into query contextualization and "
+            "grounded prompt construction so follow-up questions resolve prior "
+            "entities and topics."
+        ),
+        "components": [
+            "contextualize_question(question, history)",
+            "multi-turn chat history in build_messages()",
+        ],
+    },
+    {
+        "id": "rag_stream",
+        "name": "RAGStream (Real-Time SSE Streaming + CosineExplorer)",
+        "source": "gurucharanmk/StepByStep-RAG -> RAGStream & CosineExplorer",
+        "description": (
+            "Streams generated tokens in real time over Server-Sent Events "
+            "(POST /query/stream) and exposes direct embedding cosine similarity "
+            "inspection (POST /similarity)."
+        ),
+        "components": [
+            "cosine_similarity() / POST /similarity",
+            "generate_stream() / POST /query/stream",
+        ],
+    },
 ]
+
+
+_FOLLOWUP_MARKERS = re.compile(
+    r"\b(it|its|they|them|their|those|these|that|this|what about|how about|and for|else|more)\b",
+    re.IGNORECASE,
+)
+
+
+def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    """Compute exact cosine similarity from scratch (StepByStep-RAG CosineExplorer)."""
+    if len(vec_a) != len(vec_b):
+        raise ValueError(
+            f"Vector dimensions must match ({len(vec_a)} != {len(vec_b)})"
+        )
+    if not vec_a:
+        return 0.0
+    dot = sum(float(a) * float(b) for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(float(a) * float(a) for a in vec_a))
+    norm_b = math.sqrt(sum(float(b) * float(b) for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
+
+
+def contextualize_question(
+    question: str,
+    history: Sequence[dict[str, str]] | None = None,
+    *,
+    max_turns: int = 4,
+) -> str:
+    """Enrich a follow-up question with recent user turns for retrieval (ConvoRAG).
+
+    Preserves standalone questions verbatim and appends prior user-question topic
+    context when the follow-up is short or references earlier entities.
+    """
+    clean = question.strip()
+    if not history:
+        return clean
+
+    prior_user_turns = [
+        str(turn.get("content", "")).strip()
+        for turn in history
+        if str(turn.get("role", "")).lower() == "user" and str(turn.get("content", "")).strip()
+    ]
+    if not prior_user_turns:
+        return clean
+
+    needs_context = len(clean.split()) <= 8 or bool(_FOLLOWUP_MARKERS.search(clean))
+    if not needs_context:
+        return clean
+
+    recent = " ".join(prior_user_turns[-max_turns:])
+    return f"{recent} {clean}".strip()
 
 
 def replace_t_with_space(text: str) -> str:

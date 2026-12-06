@@ -25,15 +25,15 @@ ticketing, HR policy, security, expenses, and the Orbit product are all supporte
 | Concern | Implementation |
 | --- | --- |
 | Document ingestion | Markdown-aware heading parser (`heading_aware`) + `NirDiamant/RAG_Techniques` `recursive` splitter (`recursive_split_text` + `replace_t_with_space`), PDF support, stable chunk IDs, source/section metadata, incremental single-file upload/ingest |
-| Embeddings | Local Hugging Face model (`all-MiniLM-L6-v2` by default) via `sentence-transformers` or direct `transformers` + `torch` mean pooling, with a deterministic offline hash fallback |
+| Embeddings | Local Hugging Face model (`all-MiniLM-L6-v2` by default) via `sentence-transformers` or direct `transformers` + `torch`, local Ollama embeddings (`nomic-embed-text`), and a deterministic offline hash fallback |
 | Vector database | Persistent local ChromaDB, FAISS (`IndexFlatIP`), or SQLite + NumPy cosine store |
-| Retrieval quality | Selectable `simple` mode (`RAG_Techniques` `simple_rag` pure vector similarity) or `hybrid` mode (cosine vector search + explainable lexical reranking) |
-| Grounded generation | Numbered context, strict system prompt, temperature 0, citation validation, refusal when context is insufficient |
+| Retrieval quality | Selectable `simple` mode (`RAG_Techniques` `simple_rag` pure vector similarity) or `hybrid` mode (cosine + lexical reranking), plus `ConvoRAG` follow-up contextualization and `CosineExplorer` similarity scoring |
+| Grounded generation | Numbered context, multi-turn chat history (`ConvoRAG`), strict system prompt, temperature 0, real-time SSE token streaming (`RAGStream`), citation validation, refusal when context is insufficient |
 | Offline mode | Extractive answer built only from query-overlapping sentences, always cited |
-| API | FastAPI, Pydantic schemas, `/docs`, health/readiness, `/query`, `/retrieve`, `/ingest`, `/sources`, `/chunks`, `/techniques`, `/documents/upload`, gzip compression, static cache headers |
-| Frontend | React + Vite workspace served by FastAPI at `/app/`: Ticket Inbox, Feedback, Customers, **Knowledge Q&A & Vector Store Inspector**, and the live cited assistant panel |
+| API | FastAPI, Pydantic schemas, `/docs`, `/health`, `/query`, `/query/stream` (SSE), `/retrieve`, `/similarity`, `/ingest`, `/sources`, `/chunks`, `/techniques`, `/documents/upload`, gzip compression, static cache headers |
+| Frontend | React + Vite workspace served by FastAPI at `/app/`: Ticket Inbox, Feedback, Customers, **Knowledge Q&A** (streaming chat, CosineExplorer, vector-store inspector), and the live cited assistant panel |
 | Observability | Per-request latency, `Server-Timing`, slow-request logs, web-vitals reporting, optional OpenTelemetry traces |
-| Testing | 32 Python tests covering `RAG_Techniques` helpers, ingestion, retrieval, generation, FAISS/SQLite persistence, document upload/delete, and FastAPI endpoints |
+| Testing | 38 Python tests covering `RAG_Techniques` + `StepByStep-RAG` (`CosineExplorer`, `OllamaEmbedder`, `ConvoRAG`, `RAGStream`), ingestion, retrieval, generation, FAISS/SQLite persistence, upload/delete, and FastAPI endpoints |
 
 ---
 
@@ -70,6 +70,15 @@ This project implements the foundational **Simple RAG** workflow from [`NirDiama
 - `recursive_split_text()` — hierarchical separator-based overlapping chunker mirroring `RecursiveCharacterTextSplitter` (enabled via `CHUNKING_STRATEGY=recursive` or `--chunking-strategy recursive`).
 - `show_context()` — renders retrieved passages and scores for inspection in `/retrieve`, `/query`, and the Knowledge Q&A UI.
 - `SimpleRAGPipeline` — self-contained `ingest()` -> `retrieve(retrieval_mode="simple")` -> `ask()` pipeline over ChromaDB, FAISS, or SQLite.
+
+### `gurucharanmk/StepByStep-RAG` Integration (`CosineExplorer`, `ConvoRAG`, `RAGStream`)
+
+Building on [`gurucharanmk/StepByStep-RAG`](https://github.com/gurucharanmk/StepByStep-RAG), the project also includes:
+
+- **`CosineExplorer` (`cosine_similarity()` + `POST /similarity`):** Computes exact cosine similarity and distance from scratch between any two texts using the active embedder, with an interactive comparison widget inside the **Knowledge Q&A** view.
+- **`OllamaEmbedder` (`EMBEDDING_BACKEND=ollama`):** Supports local Ollama embedding models such as `nomic-embed-text` via `/api/embed`.
+- **`ConvoRAG` (`history` + `contextualize_question()`):** Carries multi-turn conversation history across follow-up questions in both retrieval and grounded prompt construction.
+- **`RAGStream` (`generate_stream()` + `POST /query/stream`):** Streams real-time SSE `metadata`, `token`, and `done` events to the Knowledge Q&A chat UI.
 
 ### Request flow
 
@@ -366,11 +375,13 @@ Example (abridged):
 | --- | --- | --- |
 | `GET` | `/` | Service metadata and endpoint directory |
 | `GET` | `/health` | Readiness, chunk/document counts, embedding dimension, effective backends |
-| `GET` | `/techniques` | Active & available RAG techniques (`simple` vs `hybrid`, chunking strategies, vector backends) |
+| `GET` | `/techniques` | Active & available RAG techniques (`simple`, `hybrid`, `convo_rag`, `rag_stream`) |
 | `GET` | `/sources` | Indexed source files and chunk counts (`limit`, `offset`) |
 | `GET` | `/chunks` | Inspect stored vector-store chunks, IDs, headings, hashes, dimensions, and text (`source`, `limit`, `offset`) |
-| `POST` | `/retrieve` | Run retrieval only (`simple` or `hybrid`) and return chunks + `show_context` prompt preview |
-| `POST` | `/query` | Retrieve, generate, and return answer + citations + source texts + `formatted_context` |
+| `POST` | `/similarity` | Compute cosine similarity and distance between two texts (`CosineExplorer`) |
+| `POST` | `/retrieve` | Run retrieval only (`simple` or `hybrid`, with optional `history`) and return chunks + `show_context` prompt preview |
+| `POST` | `/query` | Retrieve, generate (multi-turn `history` supported), and return answer + citations + source texts + `formatted_context` |
+| `POST` | `/query/stream` | Real-time SSE token-streaming RAG endpoint (`event: metadata`, `token`, `done`) |
 | `POST` | `/ingest` | Re-index from `DATA_DIR`; accepts `reset` and optional `chunking_strategy` |
 | `POST` | `/documents/upload` | Upload `.md`, `.txt`, or `.pdf` and immediately chunk, embed, and store in vector DB |
 | `DELETE` | `/documents/{filename}` | Delete a document file and purge its chunks from the vector store |
@@ -676,7 +687,7 @@ calls an external API.
 Current result:
 
 ```text
-32 passed
+38 passed
 ```
 
 Tests cover:
@@ -783,6 +794,8 @@ docs: document the Customer Feedback and Ticketing frontend
 Add performance improvements and Render deployment
 Polish support inbox with Unslop design pass
 feat(rag): integrate RAG_Techniques simple_rag, HF/FAISS backends, and inspector
+chore(rag): refine chunk overlap boundaries, default hybrid UI, and FAISS tests
+feat(rag): add StepByStep-RAG ConvoRAG, RAGStream SSE, CosineExplorer, and OllamaEmbedder
 ```
 
 To publish it:

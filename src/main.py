@@ -7,11 +7,13 @@ Run locally:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -22,14 +24,14 @@ if __package__ in (None, ""):  # Support `python src/main.py`.
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src import __version__
 from src.config import Settings
 from src.embeddings import create_embedder
-from src.generate import GroundedGenerator
+from src.generate import GeneratedAnswer, GroundedGenerator
 from src.ingest import (
     SUPPORTED_EXTENSIONS,
     DocumentReadError,
@@ -37,8 +39,13 @@ from src.ingest import (
     ingest_directory,
     ingest_file,
 )
-from src.rag_techniques import TECHNIQUE_REGISTRY, show_context
-from src.retrieve import EmptyKnowledgeBaseError, Retriever, format_sources
+from src.rag_techniques import (
+    TECHNIQUE_REGISTRY,
+    contextualize_question,
+    cosine_similarity,
+    show_context,
+)
+from src.retrieve import EmptyKnowledgeBaseError, RetrievedChunk, Retriever, format_sources
 from src.vector_store import create_vector_store
 
 LOGGER = logging.getLogger(__name__)
@@ -81,6 +88,11 @@ def _safe_document_path(data_dir: Path, filename: str) -> Path:
     return target
 
 
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
 class QueryRequest(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
@@ -111,6 +123,11 @@ class QueryRequest(BaseModel):
             "or 'hybrid' (vector + lexical rerank)."
         ),
     )
+    history: list[ChatTurn] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Optional multi-turn conversation history (StepByStep-RAG ConvoRAG).",
+    )
 
     @field_validator("question")
     @classmethod
@@ -125,6 +142,7 @@ class RetrieveRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=2000)
     top_k: int | None = Field(default=None, ge=1, le=20)
     retrieval_mode: Literal["simple", "hybrid"] | None = None
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
 
     @field_validator("question")
     @classmethod
@@ -133,6 +151,29 @@ class RetrieveRequest(BaseModel):
         if len(cleaned) < 2:
             raise ValueError("question must contain at least 2 non-whitespace characters")
         return cleaned
+
+
+class SimilarityRequest(BaseModel):
+    text_a: str = Field(..., min_length=1, max_length=4000)
+    text_b: str = Field(..., min_length=1, max_length=4000)
+
+    @field_validator("text_a", "text_b")
+    @classmethod
+    def _strip_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("text must not be blank")
+        return cleaned
+
+
+class SimilarityResponse(BaseModel):
+    text_a: str
+    text_b: str
+    similarity: float
+    distance: float
+    embedding_backend: str
+    embedding_model: str
+    dimension: int
 
 
 class SourceOut(BaseModel):
@@ -275,22 +316,14 @@ class RAGService:
         self.retriever = Retriever(settings, self.store, self.embedder)
         self.generator = GroundedGenerator(settings)
 
-    def answer(
+    def _build_query_response(
         self,
         question: str,
-        *,
-        top_k: int | None = None,
-        retrieval_mode: str | None = None,
+        active_mode: str,
+        chunks: list[RetrievedChunk],
+        generated: GeneratedAnswer,
+        started: float,
     ) -> QueryResponse:
-        started = time.perf_counter()
-        active_mode = (retrieval_mode or self.settings.retrieval_mode).strip().lower()
-        chunks = self.retriever.retrieve(
-            question,
-            top_k=top_k,
-            retrieval_mode=active_mode,
-        )
-        generated = self.generator.generate(question, chunks)
-
         sources = format_sources(chunks)
         cited_numbers = set(generated.citations)
         for source in sources:
@@ -321,12 +354,92 @@ class RAGService:
             warnings=generated.warnings,
         )
 
+    def answer(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        retrieval_mode: str | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> QueryResponse:
+        started = time.perf_counter()
+        active_mode = (retrieval_mode or self.settings.retrieval_mode).strip().lower()
+        chunks = self.retriever.retrieve(
+            question,
+            top_k=top_k,
+            retrieval_mode=active_mode,
+            history=history,
+        )
+        generated = self.generator.generate(question, chunks, history=history)
+        return self._build_query_response(question, active_mode, chunks, generated, started)
+
+    def stream_answer(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        retrieval_mode: str | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> Iterator[str]:
+        started = time.perf_counter()
+        active_mode = (retrieval_mode or self.settings.retrieval_mode).strip().lower()
+        effective_query = contextualize_question(question, history)
+        chunks = self.retriever.retrieve(
+            question,
+            top_k=top_k,
+            retrieval_mode=active_mode,
+            history=history,
+        )
+        sources = format_sources(chunks)
+        for source in sources:
+            source["cited"] = False
+        formatted_ctx = show_context(chunks)
+
+        def _sse(event: str, data: dict[str, Any]) -> str:
+            return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=True)}\n\n"
+
+        def _generator() -> Iterator[str]:
+            yield _sse(
+                "metadata",
+                {
+                    "question": question.strip(),
+                    "effective_query": effective_query,
+                    "retrieval_mode": active_mode,
+                    "sources": sources,
+                    "formatted_context": formatted_ctx,
+                },
+            )
+            for item in self.generator.generate_stream(question, chunks, history=history):
+                if item["event"] == "token":
+                    yield _sse("token", {"delta": item["delta"]})
+                elif item["event"] == "done":
+                    response = self._build_query_response(
+                        question, active_mode, chunks, item["answer"], started
+                    )
+                    yield _sse("done", response.model_dump())
+
+        return _generator()
+
+    def compare_similarity(self, text_a: str, text_b: str) -> SimilarityResponse:
+        vectors = self.embedder.embed_documents([text_a, text_b])
+        sim = cosine_similarity(vectors[0], vectors[1])
+        return SimilarityResponse(
+            text_a=text_a,
+            text_b=text_b,
+            similarity=round(sim, 6),
+            distance=round(1.0 - sim, 6),
+            embedding_backend=self.embedder.name,
+            embedding_model=self.embedder.model_id,
+            dimension=len(vectors[0]),
+        )
+
     def retrieve_only(
         self,
         question: str,
         *,
         top_k: int | None = None,
         retrieval_mode: str | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> RetrieveResponse:
         started = time.perf_counter()
         active_mode = (retrieval_mode or self.settings.retrieval_mode).strip().lower()
@@ -335,6 +448,7 @@ class RAGService:
             question,
             top_k=effective_k,
             retrieval_mode=active_mode,
+            history=history,
         )
         sources = format_sources(chunks)
         for source in sources:
@@ -542,6 +656,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "techniques": "/techniques",
             "retrieve": "POST /retrieve",
             "query": "POST /query",
+            "query_stream": "POST /query/stream",
+            "similarity": "POST /similarity",
             "ingest": "POST /ingest",
             "upload": "POST /documents/upload",
         }
@@ -563,6 +679,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "supported_embedding_backends": [
                 "sentence-transformers",
                 "huggingface",
+                "ollama",
                 "hash",
             ],
             "techniques": TECHNIQUE_REGISTRY,
@@ -621,9 +738,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 payload.question,
                 top_k=payload.top_k,
                 retrieval_mode=payload.retrieval_mode,
+                history=[turn.model_dump() for turn in payload.history],
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/similarity", response_model=SimilarityResponse, tags=["rag"])
+    def similarity(payload: SimilarityRequest, request: Request) -> SimilarityResponse:
+        return request.app.state.service.compare_similarity(payload.text_a, payload.text_b)
 
     @app.post("/query", response_model=QueryResponse, tags=["rag"])
     def query(payload: QueryRequest, request: Request) -> QueryResponse:
@@ -632,9 +754,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 payload.question,
                 top_k=payload.top_k,
                 retrieval_mode=payload.retrieval_mode,
+                history=[turn.model_dump() for turn in payload.history],
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/query/stream", tags=["rag"])
+    def query_stream(payload: QueryRequest, request: Request) -> StreamingResponse:
+        try:
+            stream = request.app.state.service.stream_answer(
+                payload.question,
+                top_k=payload.top_k,
+                retrieval_mode=payload.retrieval_mode,
+                history=[turn.model_dump() for turn in payload.history],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return StreamingResponse(
+            stream,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/ingest", response_model=IngestResponse, tags=["knowledge base"])
     def ingest(payload: IngestRequest, request: Request) -> IngestResponse:

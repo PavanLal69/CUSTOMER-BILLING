@@ -515,7 +515,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--embedding-backend",
-        choices=["auto", "sentence-transformers", "huggingface", "hash"],
+        choices=["auto", "sentence-transformers", "huggingface", "ollama", "hash"],
         help="Embedding backend override",
     )
     parser.add_argument(

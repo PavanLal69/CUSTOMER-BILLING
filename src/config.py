@@ -89,6 +89,7 @@ class Settings:
 
     embedding_backend: str = "auto"
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
+    ollama_base_url: str = "http://127.0.0.1:11434"
     vector_backend: str = "auto"
     collection_name: str = "northstar_docs"
 
@@ -144,6 +145,9 @@ class Settings:
             embedding_backend=(_env("EMBEDDING_BACKEND", "auto") or "auto").lower(),
             embedding_model=_env("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
             or DEFAULT_EMBEDDING_MODEL,
+            ollama_base_url=(
+                _env("OLLAMA_BASE_URL", "http://127.0.0.1:11434") or "http://127.0.0.1:11434"
+            ).rstrip("/"),
             vector_backend=(_env("VECTOR_BACKEND", "auto") or "auto").lower(),
             collection_name=_env("COLLECTION_NAME", "northstar_docs") or "northstar_docs",
             llm_provider=(_env("LLM_PROVIDER", "auto") or "auto").lower(),

@@ -8,6 +8,7 @@ export default defineConfig(({ mode }) => ({
     port: 5173,
     proxy: {
       '/query': 'http://127.0.0.1:8000',
+      '/similarity': 'http://127.0.0.1:8000',
       '/retrieve': 'http://127.0.0.1:8000',
       '/health': 'http://127.0.0.1:8000',
       '/sources': 'http://127.0.0.1:8000',

@@ -9,11 +9,14 @@ system remains demonstrable and honest about its sources.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sys
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 if __package__ in (None, ""):  # Support `python src/generate.py`.
@@ -84,17 +87,29 @@ def format_context(chunks: list[RetrievedChunk]) -> str:
     return "\n\n---\n\n".join(blocks)
 
 
-def build_messages(question: str, chunks: list[RetrievedChunk]) -> list[dict[str, str]]:
-    """Build the grounded chat prompt."""
+def build_messages(
+    question: str,
+    chunks: list[RetrievedChunk],
+    *,
+    history: Sequence[dict[str, str]] | None = None,
+    max_history_turns: int = 6,
+) -> list[dict[str, str]]:
+    """Build the grounded chat prompt, optionally preserving recent conversation turns."""
+    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if history:
+        for turn in list(history)[-max_history_turns:]:
+            role = str(turn.get("role", "")).strip().lower()
+            content = str(turn.get("content", "")).strip()
+            if role in {"user", "assistant"} and content:
+                messages.append({"role": role, "content": content})
+
     user_prompt = (
         f"CONTEXT:\n{format_context(chunks)}\n\n"
         f"QUESTION:\n{question.strip()}\n\n"
         "Answer using only the context. Cite every factual sentence."
     )
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
+    messages.append({"role": "user", "content": user_prompt})
+    return messages
 
 
 def parse_citations(text: str, max_source: int) -> tuple[list[int], list[int]]:
@@ -250,81 +265,18 @@ class GroundedGenerator:
     def mode(self) -> str:
         return "offline-extractive" if self.provider == "offline" else f"llm:{self.provider}"
 
-    def generate(self, question: str, chunks: list[RetrievedChunk]) -> GeneratedAnswer:
-        if not chunks:
-            return GeneratedAnswer(
-                text=_REFUSAL,
-                citations=[],
-                mode="no-context",
-                model=self.model,
-                warnings=["No relevant chunks were retrieved."],
-            )
-
-        if self.provider == "offline":
-            answer = self._extractive_answer(question, chunks)
-            if self._configuration_warning:
-                answer.warnings.insert(0, self._configuration_warning)
-            return answer
-
-        try:
-            return self._llm_answer(question, chunks)
-        except Exception as exc:  # Network, auth, quota, malformed response...
-            LOGGER.warning(
-                "LLM provider %s failed (%s: %s); using extractive fallback",
-                self.provider,
-                type(exc).__name__,
-                exc,
-            )
-            fallback = self._extractive_answer(question, chunks)
-            fallback.mode = "extractive-fallback"
-            fallback.warnings.insert(
-                0,
-                f"LLM provider {self.provider} failed ({type(exc).__name__}: {exc}). "
-                "The answer was produced by the offline extractor instead.",
-            )
-            return fallback
-
-    def _llm_answer(self, question: str, chunks: list[RetrievedChunk]) -> GeneratedAnswer:
-        if not self.base_url:
-            raise GenerationError("No LLM base URL configured")
-
-        endpoint = f"{self.base_url}/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
-        payload = {
-            "model": self.model,
-            "messages": build_messages(question, chunks),
-            "temperature": self.settings.llm_temperature,
-            "max_tokens": self.settings.llm_max_tokens,
-            "stream": False,
-        }
-
-        trust_env = urlparse(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}
-        with httpx.Client(
-            timeout=self.settings.llm_timeout_seconds,
-            trust_env=trust_env,
-        ) as client:
-            response = client.post(endpoint, json=payload, headers=headers)
-
-        if response.status_code >= 400:
-            detail = response.text.strip().replace("\n", " ")[:300]
-            raise GenerationError(f"HTTP {response.status_code} from LLM provider: {detail}")
-
-        try:
-            data = response.json()
-            choice = data["choices"][0]
-            message = choice["message"]
-            content = (message.get("content") or "").strip()
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise GenerationError("LLM response did not match the chat-completions schema") from exc
-
+    def _finalize_llm_answer(
+        self,
+        content: str,
+        chunks: list[RetrievedChunk],
+        *,
+        finish_reason: str = "",
+    ) -> GeneratedAnswer:
+        content = content.strip()
         if not content:
             raise GenerationError("LLM returned an empty answer")
 
         warnings: list[str] = []
-        finish_reason = str(choice.get("finish_reason") or "")
         if finish_reason == "length":
             warnings.append("The LLM answer was truncated at LLM_MAX_TOKENS.")
 
@@ -346,6 +298,190 @@ class GroundedGenerator:
             mode=f"llm:{self.provider}",
             model=self.model,
             warnings=warnings,
+        )
+
+    def _build_request(
+        self,
+        question: str,
+        chunks: list[RetrievedChunk],
+        *,
+        history: Sequence[dict[str, str]] | None = None,
+        stream: bool = False,
+    ) -> tuple[str, dict[str, str], dict[str, Any], bool]:
+        if not self.base_url:
+            raise GenerationError("No LLM base URL configured")
+
+        endpoint = f"{self.base_url}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        payload = {
+            "model": self.model,
+            "messages": build_messages(question, chunks, history=history),
+            "temperature": self.settings.llm_temperature,
+            "max_tokens": self.settings.llm_max_tokens,
+            "stream": stream,
+        }
+        trust_env = urlparse(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}
+        return endpoint, headers, payload, trust_env
+
+    def generate(
+        self,
+        question: str,
+        chunks: list[RetrievedChunk],
+        *,
+        history: Sequence[dict[str, str]] | None = None,
+    ) -> GeneratedAnswer:
+        if not chunks:
+            return GeneratedAnswer(
+                text=_REFUSAL,
+                citations=[],
+                mode="no-context",
+                model=self.model,
+                warnings=["No relevant chunks were retrieved."],
+            )
+
+        if self.provider == "offline":
+            answer = self._extractive_answer(question, chunks)
+            if self._configuration_warning:
+                answer.warnings.insert(0, self._configuration_warning)
+            return answer
+
+        try:
+            return self._llm_answer(question, chunks, history=history)
+        except Exception as exc:  # Network, auth, quota, malformed response...
+            LOGGER.warning(
+                "LLM provider %s failed (%s: %s); using extractive fallback",
+                self.provider,
+                type(exc).__name__,
+                exc,
+            )
+            fallback = self._extractive_answer(question, chunks)
+            fallback.mode = "extractive-fallback"
+            fallback.warnings.insert(
+                0,
+                f"LLM provider {self.provider} failed ({type(exc).__name__}: {exc}). "
+                "The answer was produced by the offline extractor instead.",
+            )
+            return fallback
+
+    def generate_stream(
+        self,
+        question: str,
+        chunks: list[RetrievedChunk],
+        *,
+        history: Sequence[dict[str, str]] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield token deltas and a final validated ``GeneratedAnswer`` (RAGStream)."""
+        if not chunks:
+            answer = GeneratedAnswer(
+                text=_REFUSAL,
+                citations=[],
+                mode="no-context",
+                model=self.model,
+                warnings=["No relevant chunks were retrieved."],
+            )
+            for token in re.findall(r"\S+\s*", answer.text):
+                yield {"event": "token", "delta": token}
+            yield {"event": "done", "answer": answer}
+            return
+
+        if self.provider == "offline":
+            answer = self._extractive_answer(question, chunks)
+            if self._configuration_warning:
+                answer.warnings.insert(0, self._configuration_warning)
+            for token in re.findall(r"\S+\s*", answer.text):
+                yield {"event": "token", "delta": token}
+            yield {"event": "done", "answer": answer}
+            return
+
+        emitted = False
+        try:
+            endpoint, headers, payload, trust_env = self._build_request(
+                question, chunks, history=history, stream=True
+            )
+            parts: list[str] = []
+            finish_reason = ""
+            with httpx.Client(timeout=self.settings.llm_timeout_seconds, trust_env=trust_env) as client:
+                with client.stream("POST", endpoint, json=payload, headers=headers) as response:
+                    if response.status_code >= 400:
+                        body = response.read().decode("utf-8", errors="replace").strip()[:300]
+                        raise GenerationError(f"HTTP {response.status_code} from LLM provider: {body}")
+
+                    for raw_line in response.iter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_part = line[5:].strip()
+                        if data_part == "[DONE]":
+                            break
+                        try:
+                            chunk_json = json.loads(data_part)
+                            choice = (chunk_json.get("choices") or [{}])[0]
+                            delta = (choice.get("delta") or {}).get("content") or ""
+                            if choice.get("finish_reason"):
+                                finish_reason = str(choice["finish_reason"])
+                        except (ValueError, TypeError, IndexError):
+                            continue
+                        if delta:
+                            emitted = True
+                            parts.append(delta)
+                            yield {"event": "token", "delta": delta}
+
+            answer = self._finalize_llm_answer("".join(parts), chunks, finish_reason=finish_reason)
+            yield {"event": "done", "answer": answer}
+        except Exception as exc:
+            LOGGER.warning(
+                "Streaming LLM provider %s failed (%s: %s); using extractive fallback",
+                self.provider,
+                type(exc).__name__,
+                exc,
+            )
+            fallback = self._extractive_answer(question, chunks)
+            fallback.mode = "extractive-fallback"
+            fallback.warnings.insert(
+                0,
+                f"LLM provider {self.provider} failed ({type(exc).__name__}: {exc}). "
+                "The answer was produced by the offline extractor instead.",
+            )
+            if not emitted:
+                for token in re.findall(r"\S+\s*", fallback.text):
+                    yield {"event": "token", "delta": token}
+            yield {"event": "done", "answer": fallback}
+
+    def _llm_answer(
+        self,
+        question: str,
+        chunks: list[RetrievedChunk],
+        *,
+        history: Sequence[dict[str, str]] | None = None,
+    ) -> GeneratedAnswer:
+        endpoint, headers, payload, trust_env = self._build_request(
+            question, chunks, history=history, stream=False
+        )
+        with httpx.Client(
+            timeout=self.settings.llm_timeout_seconds,
+            trust_env=trust_env,
+        ) as client:
+            response = client.post(endpoint, json=payload, headers=headers)
+
+        if response.status_code >= 400:
+            detail = response.text.strip().replace("\n", " ")[:300]
+            raise GenerationError(f"HTTP {response.status_code} from LLM provider: {detail}")
+
+        try:
+            data = response.json()
+            choice = data["choices"][0]
+            message = choice["message"]
+            content = (message.get("content") or "").strip()
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise GenerationError("LLM response did not match the chat-completions schema") from exc
+
+        return self._finalize_llm_answer(
+            content,
+            chunks,
+            finish_reason=str(choice.get("finish_reason") or ""),
         )
 
     def _extractive_answer(self, question: str, chunks: list[RetrievedChunk]) -> GeneratedAnswer:

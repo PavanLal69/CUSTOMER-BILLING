@@ -1,6 +1,6 @@
 # System Architecture & RAG Pipeline Guide
 
-This document explains how the **Northstar Labs RAG Knowledge Q&A System** works end-to-end, how the FastAPI backend connects to the RAG pipeline, how [`NirDiamant/RAG_Techniques`](https://github.com/NirDiamant/RAG_Techniques) (`simple_rag.ipynb` + `helper_functions.py`) is implemented, and exactly what is stored inside `vector_store/`.
+This document explains how the **Northstar Labs RAG Knowledge Q&A System** works end-to-end, how the FastAPI backend connects to the RAG pipeline, how [`NirDiamant/RAG_Techniques`](https://github.com/NirDiamant/RAG_Techniques) (`simple_rag.ipynb` + `helper_functions.py`) and [`gurucharanmk/StepByStep-RAG`](https://github.com/gurucharanmk/StepByStep-RAG) (`CosineExplorer`, `ConvoRAG`, `RAGStream`, Ollama embeddings) are implemented, and exactly what is stored inside `vector_store/`.
 
 ---
 
@@ -15,16 +15,16 @@ flowchart TB
 
     subgraph FastAPI["FastAPI Backend (src/main.py)"]
         Middleware["CORS + GZip + Server-Timing + Optional OTel"]
-        Routes["Endpoints:<br/>GET /health · GET /sources · GET /chunks · GET /techniques<br/>POST /query · POST /retrieve · POST /ingest<br/>POST /documents/upload · DELETE /documents/{filename}"]
+        Routes["Endpoints:<br/>GET /health · GET /sources · GET /chunks · GET /techniques<br/>POST /query · POST /query/stream · POST /retrieve · POST /similarity<br/>POST /ingest · POST /documents/upload · DELETE /documents/{filename}"]
         Service["RAGService (app.state.service)"]
     end
 
     subgraph RAGPipeline["RAG Core Modules (src/)"]
-        Tech["src/rag_techniques.py<br/>replace_t_with_space · recursive_split_text<br/>show_context · SimpleRAGPipeline"]
+        Tech["src/rag_techniques.py<br/>replace_t_with_space · recursive_split_text · cosine_similarity<br/>contextualize_question · show_context · SimpleRAGPipeline"]
         Ingest["src/ingest.py<br/>Load (.md, .txt, .pdf) · Normalize · Chunk"]
-        Embed["src/embeddings.py<br/>SentenceTransformers / HF Transformers / Hash Fallback"]
-        Retrieve["src/retrieve.py<br/>Simple Vector Search or Hybrid (Vector + Lexical)"]
-        Generate["src/generate.py<br/>Grounded Prompt · Citation Validator · Offline Extractor"]
+        Embed["src/embeddings.py<br/>SentenceTransformers / HF Transformers / Ollama / Hash"]
+        Retrieve["src/retrieve.py<br/>ConvoRAG Contextualize + Simple or Hybrid Search"]
+        Generate["src/generate.py<br/>Grounded Prompt · SSE Stream · Citation Validator · Extractor"]
     end
 
     subgraph Storage["Persistent Storage"]

@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ if __package__ in (None, ""):  # Support `python src/retrieve.py`.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.embeddings import Embedder, content_tokens
+from src.rag_techniques import contextualize_question
 from src.vector_store import SearchHit, VectorStore
 
 LOGGER = logging.getLogger(__name__)
@@ -105,10 +107,13 @@ class Retriever:
         *,
         top_k: int | None = None,
         retrieval_mode: str | None = None,
+        history: Sequence[dict[str, str]] | None = None,
     ) -> list[RetrievedChunk]:
         question = question.strip()
         if len(question) < 2:
             raise ValueError("Question must contain at least two characters")
+
+        effective_query = contextualize_question(question, history)
 
         mode = (
             retrieval_mode or getattr(self.settings, "retrieval_mode", "hybrid")
@@ -131,7 +136,7 @@ class Retriever:
         )
         candidate_count = min(candidate_count, total)
 
-        query_embedding = self.embedder.embed_query(question)
+        query_embedding = self.embedder.embed_query(effective_query)
         hits = self.store.search(query_embedding, candidate_count)
         if not hits:
             return []
@@ -142,7 +147,7 @@ class Retriever:
             results: list[RetrievedChunk] = []
             for hit in hits:
                 semantic = max(0.0, hit.score)
-                lexical = lexical_score(question, hit.text)
+                lexical = lexical_score(effective_query, hit.text)
                 if semantic >= self.settings.min_retrieval_score:
                     results.append(
                         RetrievedChunk.from_hit(
@@ -156,7 +161,7 @@ class Retriever:
             LOGGER.info(
                 "Retrieved %d chunks (mode=simple) for %r (top_score=%.3f)",
                 len(results),
-                question[:80],
+                effective_query[:80],
                 results[0].score if results else 0.0,
             )
             return results
@@ -170,7 +175,7 @@ class Retriever:
         reranked: list[RetrievedChunk] = []
         for hit in hits:
             semantic = max(0.0, hit.score)
-            lexical = lexical_score(question, hit.text)
+            lexical = lexical_score(effective_query, hit.text)
             final = semantic_weight * semantic + lexical_weight * lexical
             reranked.append(
                 RetrievedChunk.from_hit(
@@ -188,7 +193,7 @@ class Retriever:
         LOGGER.info(
             "Retrieved %d chunks (mode=hybrid) for %r (candidates=%d, top_score=%.3f)",
             len(result),
-            question[:80],
+            effective_query[:80],
             len(hits),
             result[0].score if result else 0.0,
         )

@@ -2835,10 +2835,35 @@ a:focus-visible {
   flex-wrap: wrap;
 }
 
-.cx-rag-results {
+.cx-rag-results,
+.cx-rag-chat-thread {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
+}
+
+.cx-rag-chat-msg--user {
+  background: #f6f1eb;
+  border-color: #e5ded4;
+}
+
+.cx-rag-input {
+  width: 100%;
+  border: 1px solid #d9cfc2;
+  border-radius: 8px;
+  background: #fffdfa;
+  color: #211e1a;
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+
+.cx-rag-sim-result {
+  font-size: 12px;
+  color: #211e1a;
+  background: #f6f1eb;
+  border: 1px solid #e5ded4;
+  border-radius: 8px;
+  padding: 6px 10px;
 }
 
 .cx-rag-answer-card {

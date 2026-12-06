@@ -1,9 +1,11 @@
 import {
   ArrowUp,
   BookOpen,
+  Compass,
   Database,
   FileText,
   Layers,
+  MessageSquare,
   RefreshCw,
   Search,
   Trash2,
@@ -11,18 +13,22 @@ import {
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import {
-  askKnowledge,
+  compareSimilarity,
   deleteDocument,
   getChunks,
   getSources,
   retrieveKnowledge,
+  streamKnowledge,
   triggerIngest,
   uploadDocument,
+  type ChatTurn,
   type ChunkingStrategy,
   type RagAnswer,
   type RagChunksPage,
   type RagHealth,
   type RagRetrieveResult,
+  type RagSimilarityResult,
+  type RagSource,
   type RagSourceRow,
   type RetrievalMode,
 } from '../api'
@@ -32,6 +38,16 @@ interface KnowledgeViewProps {
   health: RagHealth | null
   onRefreshHealth: () => Promise<void>
   onNotify: (message: string) => void
+}
+
+interface ConversationMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  streaming?: boolean
+  answer?: RagAnswer
+  sources?: RagSource[]
+  formattedContext?: string
 }
 
 const CORE_SAMPLE_DOCS = new Set([
@@ -54,9 +70,14 @@ export const KnowledgeView = memo(function KnowledgeView({
 
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [answer, setAnswer] = useState<RagAnswer | null>(null)
+  const [messages, setMessages] = useState<ConversationMessage[]>([])
   const [retrieveOnly, setRetrieveOnly] = useState<RagRetrieveResult | null>(null)
   const [showContextBox, setShowContextBox] = useState(false)
+
+  const [simA, setSimA] = useState('How many vacation days do employees receive?')
+  const [simB, setSimB] = useState('Eligible employees get 20 days of paid time off per year.')
+  const [simResult, setSimResult] = useState<RagSimilarityResult | null>(null)
+  const [simLoading, setSimLoading] = useState(false)
 
   const [sources, setSources] = useState<RagSourceRow[]>([])
   const [selectedSource, setSelectedSource] = useState<string | null>(null)
@@ -66,21 +87,24 @@ export const KnowledgeView = memo(function KnowledgeView({
   const [uploading, setUploading] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const loadStoreContents = useCallback(async (sourceFilter: string | null) => {
-    setLoadingStore(true)
-    try {
-      const [sourcesRes, chunksRes] = await Promise.all([
-        getSources(100, 0),
-        getChunks(sourceFilter, 40, 0),
-      ])
-      setSources(sourcesRes.sources)
-      setChunksPage(chunksRes)
-    } catch (reason) {
-      onNotify(reason instanceof Error ? reason.message : 'Could not inspect vector store.')
-    } finally {
-      setLoadingStore(false)
-    }
-  }, [onNotify])
+  const loadStoreContents = useCallback(
+    async (sourceFilter: string | null) => {
+      setLoadingStore(true)
+      try {
+        const [sourcesRes, chunksRes] = await Promise.all([
+          getSources(100, 0),
+          getChunks(sourceFilter, 40, 0),
+        ])
+        setSources(sourcesRes.sources)
+        setChunksPage(chunksRes)
+      } catch (reason) {
+        onNotify(reason instanceof Error ? reason.message : 'Could not inspect vector store.')
+      } finally {
+        setLoadingStore(false)
+      }
+    },
+    [onNotify],
+  )
 
   useEffect(() => {
     void loadStoreContents(selectedSource)
@@ -88,15 +112,64 @@ export const KnowledgeView = memo(function KnowledgeView({
 
   const runAsk = async (prompt = question) => {
     const clean = prompt.trim()
-    if (!clean || loading) return
-    setQuestion(clean)
+    if (clean.length < 2 || loading) return
+
+    const history: ChatTurn[] = messages
+      .filter((m) => !m.streaming && m.content.trim())
+      .slice(-6)
+      .map((m) => ({ role: m.role, content: m.content }))
+
+    const userMsgId = `u-${Date.now()}`
+    const botMsgId = `a-${Date.now() + 1}`
+
+    setQuestion('')
     setLoading(true)
     setError(null)
     setRetrieveOnly(null)
+    setMessages((prev) => [
+      ...prev,
+      { id: userMsgId, role: 'user', content: clean },
+      { id: botMsgId, role: 'assistant', content: '', streaming: true },
+    ])
+
     try {
-      const result = await askKnowledge(clean, { topK, retrievalMode })
-      setAnswer(result)
+      const finalAnswer = await streamKnowledge(clean, {
+        topK,
+        retrievalMode,
+        history,
+        onMetadata: (meta) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === botMsgId
+                ? { ...m, sources: meta.sources, formattedContext: meta.formatted_context }
+                : m,
+            ),
+          )
+        },
+        onToken: (delta) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === botMsgId ? { ...m, content: `${m.content}${delta}` } : m,
+            ),
+          )
+        },
+      })
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === botMsgId
+            ? {
+                ...m,
+                content: finalAnswer.answer,
+                streaming: false,
+                answer: finalAnswer,
+                sources: finalAnswer.sources,
+                formattedContext: finalAnswer.formatted_context,
+              }
+            : m,
+        ),
+      )
     } catch (reason) {
+      setMessages((prev) => prev.filter((m) => m.id !== botMsgId))
       setError(reason instanceof Error ? reason.message : 'RAG query failed.')
     } finally {
       setLoading(false)
@@ -105,18 +178,33 @@ export const KnowledgeView = memo(function KnowledgeView({
 
   const runRetrieveOnly = async () => {
     const clean = question.trim()
-    if (!clean || loading) return
+    if (clean.length < 2 || loading) return
+    const history: ChatTurn[] = messages
+      .filter((m) => !m.streaming && m.content.trim())
+      .slice(-6)
+      .map((m) => ({ role: m.role, content: m.content }))
     setLoading(true)
     setError(null)
-    setAnswer(null)
     try {
-      const result = await retrieveKnowledge(clean, { topK, retrievalMode })
+      const result = await retrieveKnowledge(clean, { topK, retrievalMode, history })
       setRetrieveOnly(result)
       setShowContextBox(true)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Retrieval failed.')
     } finally {
       setLoading(false)
+    }
+  }
+
+  const runSimilarity = async () => {
+    if (!simA.trim() || !simB.trim() || simLoading) return
+    setSimLoading(true)
+    try {
+      setSimResult(await compareSimilarity(simA, simB))
+    } catch (reason) {
+      onNotify(reason instanceof Error ? reason.message : 'Similarity check failed.')
+    } finally {
+      setSimLoading(false)
     }
   }
 
@@ -165,19 +253,22 @@ export const KnowledgeView = memo(function KnowledgeView({
     }
   }
 
-  const activeSources = answer?.sources ?? retrieveOnly?.sources ?? []
-  const activeContext = answer?.formatted_context ?? retrieveOnly?.formatted_context ?? ''
+  const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
+  const activeSources = retrieveOnly?.sources ?? latestAssistant?.sources ?? []
+  const activeContext = retrieveOnly?.formatted_context ?? latestAssistant?.formattedContext ?? ''
 
   return (
     <section className="cx-rag-workspace" aria-label="Knowledge Q&A and Vector Store Inspector">
       <div className="cx-rag-column cx-rag-column--qa">
         <header className="cx-rag-head">
           <div>
-            <span className="cx-eyebrow">Basic RAG Application · NirDiamant/RAG_Techniques</span>
+            <span className="cx-eyebrow">
+              SimpleRAG · ConvoRAG · RAGStream (RAG_Techniques + StepByStep-RAG)
+            </span>
             <h1>Internal Knowledge Q&amp;A</h1>
             <p>
-              Ask questions over the indexed knowledge base using either Simple RAG (pure cosine
-              similarity) or Hybrid RAG (vector + lexical rerank).
+              Multi-turn conversational RAG with real-time token streaming, follow-up query
+              contextualization, and selectable Simple vs. Hybrid retrieval.
             </p>
           </div>
           <div className="cx-rag-controls">
@@ -187,8 +278,8 @@ export const KnowledgeView = memo(function KnowledgeView({
                 value={retrievalMode}
                 onChange={(e) => setRetrievalMode(e.target.value as RetrievalMode)}
               >
-                <option value="simple">Simple RAG (Vector)</option>
                 <option value="hybrid">Hybrid RAG (Vector + Lexical)</option>
+                <option value="simple">Simple RAG (Pure Vector)</option>
               </select>
             </label>
             <label className="cx-rag-select">
@@ -212,8 +303,8 @@ export const KnowledgeView = memo(function KnowledgeView({
                 void runAsk()
               }
             }}
-            rows={3}
-            placeholder="Ask anything in the documents — e.g. What is the first response time for a P1 ticket?"
+            rows={2}
+            placeholder="Ask a question or follow-up (e.g. 'How many PTO days?' then 'How many carry over?')..."
             aria-label="Ask the RAG pipeline"
           />
           <div className="cx-rag-askbox__foot">
@@ -230,6 +321,18 @@ export const KnowledgeView = memo(function KnowledgeView({
               ))}
             </div>
             <div className="cx-rag-askbox__actions">
+              {messages.length > 0 && (
+                <button
+                  type="button"
+                  className="cx-text-button"
+                  onClick={() => {
+                    setMessages([])
+                    setRetrieveOnly(null)
+                  }}
+                >
+                  Clear chat
+                </button>
+              )}
               <button
                 type="button"
                 className="cx-secondary-button"
@@ -246,7 +349,7 @@ export const KnowledgeView = memo(function KnowledgeView({
                 disabled={question.trim().length < 2 || loading}
               >
                 <ArrowUp size={14} strokeWidth={2} aria-hidden />
-                {loading ? 'Running...' : 'Ask RAG'}
+                {loading ? 'Streaming...' : 'Ask RAG'}
               </button>
             </div>
           </div>
@@ -259,61 +362,78 @@ export const KnowledgeView = memo(function KnowledgeView({
           </div>
         )}
 
-        {(answer || retrieveOnly) && (
-          <div className="cx-rag-results">
-            {answer && (
-              <article className="cx-panel cx-rag-answer-card">
+        {messages.length > 0 && (
+          <div className="cx-rag-chat-thread" aria-live="polite">
+            {messages.map((msg) => (
+              <article
+                key={msg.id}
+                className={`cx-panel cx-rag-chat-msg ${msg.role === 'user' ? 'cx-rag-chat-msg--user' : 'cx-rag-answer-card'}`}
+              >
                 <div className="cx-panel__head">
                   <span>
-                    <BookOpen size={13} strokeWidth={1.8} aria-hidden /> Generated Answer
+                    {msg.role === 'user' ? (
+                      <>
+                        <MessageSquare size={13} strokeWidth={1.8} aria-hidden /> You
+                      </>
+                    ) : (
+                      <>
+                        <BookOpen size={13} strokeWidth={1.8} aria-hidden /> Knowledge Assistant
+                      </>
+                    )}
                   </span>
-                  <span className="cx-rag-meta">
-                    {answer.retrieval_mode ?? retrievalMode} · {answer.model} · {Math.round(answer.latency_ms)} ms
-                  </span>
+                  {msg.answer && (
+                    <span className="cx-rag-meta">
+                      {msg.answer.retrieval_mode ?? retrievalMode} · {msg.answer.model} ·{' '}
+                      {Math.round(msg.answer.latency_ms)} ms
+                    </span>
+                  )}
+                  {msg.streaming && <span className="cx-rag-meta">Streaming tokens...</span>}
                 </div>
-                <p className="cx-rag-answer-text">{answer.answer}</p>
-                {answer.warnings.length > 0 && (
-                  <p className="cx-ai__warning">{answer.warnings[0]}</p>
+                <p className="cx-rag-answer-text">{msg.content || '...'}</p>
+                {msg.answer?.warnings && msg.answer.warnings.length > 0 && (
+                  <p className="cx-ai__warning">{msg.answer.warnings[0]}</p>
                 )}
               </article>
+            ))}
+          </div>
+        )}
+
+        {activeSources.length > 0 && (
+          <article className="cx-panel">
+            <div className="cx-panel__head">
+              <span>Retrieved Context Chunks ({activeSources.length})</span>
+              {activeContext && (
+                <button
+                  type="button"
+                  className="cx-text-button"
+                  onClick={() => setShowContextBox((v) => !v)}
+                >
+                  {showContextBox ? 'Hide prompt context' : 'Show prompt context'}
+                </button>
+              )}
+            </div>
+
+            {showContextBox && activeContext && (
+              <pre className="cx-rag-context-pre">{activeContext}</pre>
             )}
 
-            <article className="cx-panel">
-              <div className="cx-panel__head">
-                <span>Retrieved Context Chunks ({activeSources.length})</span>
-                {activeContext && (
-                  <button
-                    type="button"
-                    className="cx-text-button"
-                    onClick={() => setShowContextBox((v) => !v)}
-                  >
-                    {showContextBox ? 'Hide prompt context' : 'Show prompt context'}
-                  </button>
-                )}
-              </div>
-
-              {showContextBox && activeContext && (
-                <pre className="cx-rag-context-pre">{activeContext}</pre>
-              )}
-
-              <div className="cx-rag-hits">
-                {activeSources.map((src) => (
-                  <div className="cx-rag-hit" key={src.id}>
-                    <div className="cx-rag-hit__head">
-                      <span className="cx-source__index">{src.citation}</span>
-                      <strong>{src.source}</strong>
-                      <span className="cx-rag-hit__section">{src.section}</span>
-                      <span className="cx-rag-hit__scores">
-                        score {src.score.toFixed(3)} · vec {src.vector_score.toFixed(3)} · lex{' '}
-                        {src.lexical_score.toFixed(3)}
-                      </span>
-                    </div>
-                    <p className="cx-rag-hit__text">{src.text}</p>
+            <div className="cx-rag-hits">
+              {activeSources.map((src) => (
+                <div className="cx-rag-hit" key={src.id}>
+                  <div className="cx-rag-hit__head">
+                    <span className="cx-source__index">{src.citation}</span>
+                    <strong>{src.source}</strong>
+                    <span className="cx-rag-hit__section">{src.section}</span>
+                    <span className="cx-rag-hit__scores">
+                      score {src.score.toFixed(3)} · vec {src.vector_score.toFixed(3)} · lex{' '}
+                      {src.lexical_score.toFixed(3)}
+                    </span>
                   </div>
-                ))}
-              </div>
-            </article>
-          </div>
+                  <p className="cx-rag-hit__text">{src.text}</p>
+                </div>
+              ))}
+            </div>
+          </article>
         )}
       </div>
 
@@ -354,6 +474,50 @@ export const KnowledgeView = memo(function KnowledgeView({
           <p className="cx-rag-store-path" title={chunksPage?.vector_store ?? health?.vector_store}>
             {chunksPage?.vector_store ?? health?.vector_store ?? ''}
           </p>
+        </div>
+
+        <div className="cx-panel">
+          <div className="cx-panel__head">
+            <span>
+              <Compass size={13} strokeWidth={1.8} aria-hidden /> CosineExplorer (Similarity)
+            </span>
+            {simResult && (
+              <span className="cx-rag-meta">cos {simResult.similarity.toFixed(4)}</span>
+            )}
+          </div>
+          <div className="cx-rag-ingest-controls">
+            <input
+              type="text"
+              className="cx-rag-input"
+              value={simA}
+              onChange={(e) => setSimA(e.target.value)}
+              aria-label="Similarity text A"
+              placeholder="First sentence..."
+            />
+            <input
+              type="text"
+              className="cx-rag-input"
+              value={simB}
+              onChange={(e) => setSimB(e.target.value)}
+              aria-label="Similarity text B"
+              placeholder="Second sentence..."
+            />
+            <button
+              type="button"
+              className="cx-secondary-button"
+              disabled={simLoading || !simA.trim() || !simB.trim()}
+              onClick={() => void runSimilarity()}
+            >
+              {simLoading ? 'Computing...' : 'Compare Cosine Similarity'}
+            </button>
+            {simResult && (
+              <div className="cx-rag-sim-result">
+                Similarity: <strong>{(simResult.similarity * 100).toFixed(1)}%</strong> (
+                {simResult.similarity.toFixed(4)} · {simResult.dimension}d{' '}
+                {simResult.embedding_backend})
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="cx-panel">
@@ -456,7 +620,9 @@ export const KnowledgeView = memo(function KnowledgeView({
               <Layers size={13} strokeWidth={1.8} aria-hidden /> Stored Chunks (
               {chunksPage?.total ?? 0})
             </span>
-            <span className="cx-rag-meta">{loadingStore ? 'Loading...' : selectedSource ?? 'All'}</span>
+            <span className="cx-rag-meta">
+              {loadingStore ? 'Loading...' : selectedSource ?? 'All'}
+            </span>
           </div>
           <div className="cx-rag-chunks-list">
             {(chunksPage?.chunks ?? []).map((chunk) => (

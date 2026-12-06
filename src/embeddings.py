@@ -37,7 +37,12 @@ _STOPWORDS = frozenset(
 
 def tokenize(text: str) -> list[str]:
     """Lowercase word tokenizer used by the fallback embedder and lexical rerank."""
-    return _TOKEN_RE.findall(text.lower())
+    tokens: list[str] = []
+    for raw in _TOKEN_RE.findall(text.lower()):
+        cleaned = raw.rstrip("._'-")
+        if cleaned:
+            tokens.append(cleaned)
+    return tokens
 
 
 def content_tokens(text: str) -> list[str]:
@@ -289,6 +294,69 @@ class HuggingFaceTransformersEmbedder(Embedder):
         return merged.tolist()
 
 
+class OllamaEmbedder(Embedder):
+    """Local Ollama embedding client (matching ``StepByStep-RAG`` / ``nomic-embed-text``).
+
+    Calls ``POST {base_url}/api/embed`` (batch-capable) and normalizes output vectors
+    to unit L2 length for cosine similarity search.
+    """
+
+    def __init__(
+        self,
+        model_id: str = "nomic-embed-text",
+        *,
+        base_url: str = "http://127.0.0.1:11434",
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        self._model_id = model_id
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+        self._dimension: int | None = None
+
+    @property
+    def name(self) -> str:
+        return "ollama"
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def dimension(self) -> int:
+        if self._dimension is None:
+            vec = self.embed_query("dimension probe")
+            self._dimension = len(vec)
+        return self._dimension
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        import httpx
+        from urllib.parse import urlparse
+
+        endpoint = f"{self._base_url}/api/embed"
+        trust_env = urlparse(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}
+        with httpx.Client(timeout=self._timeout, trust_env=trust_env) as client:
+            response = client.post(
+                endpoint,
+                json={"model": self._model_id, "input": list(texts)},
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Ollama embeddings failed (HTTP {response.status_code}): {response.text[:250]}"
+            )
+        payload = response.json()
+        raw_vectors = payload.get("embeddings")
+        if not raw_vectors:
+            raise RuntimeError("Ollama /api/embed response did not contain 'embeddings'")
+        matrix = np.asarray(raw_vectors, dtype=np.float32)
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        norms = np.where(norms == 0, 1.0, norms)
+        normalized = matrix / norms
+        self._dimension = int(normalized.shape[1])
+        return normalized.tolist()
+
+
 def _has_transformers_stack() -> bool:
     return (
         importlib.util.find_spec("transformers") is not None
@@ -335,6 +403,15 @@ def create_embedder(settings) -> Embedder:
 
     if backend in {"hash", "hashing", "fallback"}:
         return HashingEmbedder()
+
+    if backend == "ollama":
+        model_id = settings.embedding_model
+        if model_id == "sentence-transformers/all-MiniLM-L6-v2":
+            model_id = "nomic-embed-text"
+        return OllamaEmbedder(
+            model_id=model_id,
+            base_url=getattr(settings, "ollama_base_url", "http://127.0.0.1:11434"),
+        )
 
     if backend in {"sentence-transformers", "sentence_transformers", "st"}:
         if importlib.util.find_spec("sentence_transformers") is None:
@@ -422,5 +499,5 @@ def create_embedder(settings) -> Embedder:
 
     raise ValueError(
         f"Unknown EMBEDDING_BACKEND={settings.embedding_backend!r}. "
-        "Use auto, sentence-transformers, huggingface, or hash."
+        "Use auto, sentence-transformers, huggingface, ollama, or hash."
     )

@@ -81,7 +81,12 @@ def test_retrieve_chunks_and_techniques_endpoints(client: TestClient) -> None:
 
     tech_res = client.get("/techniques")
     assert tech_res.status_code == 200
-    assert {t["id"] for t in tech_res.json()["techniques"]} == {"simple", "hybrid"}
+    assert {t["id"] for t in tech_res.json()["techniques"]} == {
+        "simple",
+        "hybrid",
+        "convo_rag",
+        "rag_stream",
+    }
 
 
 def test_document_upload_and_delete_roundtrip(client: TestClient) -> None:
