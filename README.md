@@ -33,7 +33,7 @@ ticketing, HR policy, security, expenses, and the Orbit product are all supporte
 | API | FastAPI, Pydantic schemas, `/docs`, health/readiness, `/query`, `/retrieve`, `/ingest`, `/sources`, `/chunks`, `/techniques`, `/documents/upload`, gzip compression, static cache headers |
 | Frontend | React + Vite workspace served by FastAPI at `/app/`: Ticket Inbox, Feedback, Customers, **Knowledge Q&A & Vector Store Inspector**, and the live cited assistant panel |
 | Observability | Per-request latency, `Server-Timing`, slow-request logs, web-vitals reporting, optional OpenTelemetry traces |
-| Testing | 31 Python tests covering `RAG_Techniques` helpers, ingestion, retrieval, generation, vector store inspection, document upload/delete, and FastAPI endpoints |
+| Testing | 32 Python tests covering `RAG_Techniques` helpers, ingestion, retrieval, generation, FAISS/SQLite persistence, document upload/delete, and FastAPI endpoints |
 
 ---
 
@@ -676,7 +676,7 @@ calls an external API.
 Current result:
 
 ```text
-31 passed
+32 passed
 ```
 
 Tests cover:

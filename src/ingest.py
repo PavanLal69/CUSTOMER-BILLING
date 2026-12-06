@@ -187,14 +187,18 @@ def _window_text(text: str, size: int, overlap: int) -> list[str]:
             break
 
         next_start = max(end - overlap, start + 1)
-        # Do not begin the overlap in the middle of a word.
-        while (
-            next_start < end
-            and next_start > 0
-            and text[next_start - 1].isalnum()
-            and text[next_start].isalnum()
-        ):
-            next_start += 1
+        prev_nl = text.rfind("\n", max(start + 1, end - overlap * 2), next_start)
+        if prev_nl != -1 and prev_nl + 1 < end:
+            next_start = prev_nl + 1
+        else:
+            # Do not begin the overlap in the middle of a word.
+            while (
+                next_start < end
+                and next_start > 0
+                and text[next_start - 1].isalnum()
+                and text[next_start].isalnum()
+            ):
+                next_start += 1
         start = next_start
 
     return windows

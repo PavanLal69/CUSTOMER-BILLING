@@ -125,3 +125,51 @@ def test_create_embedder_hash_and_sqlite_chunk_ops(tmp_path: Path) -> None:
     assert removed == 1
     assert store.count() == 1
     store.close()
+
+
+def test_faiss_vector_store_persists_searches_and_deletes(tmp_path: Path) -> None:
+    pytest.importorskip("faiss")
+    from src.vector_store import FAISSVectorStore
+
+    embedder = HashingEmbedder()
+    store_dir = tmp_path / "faiss_store"
+    store = FAISSVectorStore(store_dir)
+    vecs = embedder.embed_documents(["PTO policy gives 20 days", "Security MFA policy"])
+    store.add(
+        [
+            VectorRecord(
+                id="f1",
+                text="PTO policy gives 20 days",
+                embedding=vecs[0],
+                metadata={
+                    "source": "handbook.md",
+                    "title": "Handbook",
+                    "heading": "PTO",
+                    "chunk_index": 0,
+                    "doc_id": "d1",
+                    "content_hash": "h1",
+                },
+            ),
+            VectorRecord(
+                id="f2",
+                text="Security MFA policy",
+                embedding=vecs[1],
+                metadata={
+                    "source": "security.md",
+                    "title": "Security",
+                    "heading": "MFA",
+                    "chunk_index": 0,
+                    "doc_id": "d2",
+                    "content_hash": "h2",
+                },
+            ),
+        ]
+    )
+
+    reloaded = FAISSVectorStore(store_dir)
+    assert reloaded.count() == 2
+    hits = reloaded.search(embedder.embed_query("20 days PTO"), top_k=1)
+    assert hits and hits[0].id == "f1"
+    assert reloaded.list_chunks(source="handbook.md")[0]["dimension"] == 768
+    assert reloaded.delete_source("handbook.md") == 1
+    assert reloaded.count() == 1

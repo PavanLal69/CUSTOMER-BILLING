@@ -48,7 +48,7 @@ export const KnowledgeView = memo(function KnowledgeView({
   onNotify,
 }: KnowledgeViewProps) {
   const [question, setQuestion] = useState('')
-  const [retrievalMode, setRetrievalMode] = useState<RetrievalMode>('simple')
+  const [retrievalMode, setRetrievalMode] = useState<RetrievalMode>('hybrid')
   const [topK, setTopK] = useState(4)
   const [chunkingStrategy, setChunkingStrategy] = useState<ChunkingStrategy>('heading_aware')
 
